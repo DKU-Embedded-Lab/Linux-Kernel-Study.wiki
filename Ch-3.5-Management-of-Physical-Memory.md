@@ -1,5 +1,4 @@
-# Ch 3.5 Management of Physical Memory
-Buddy allocator 분석
+
 ## 3.5.1 Structure of the Buddy System
 
 ```c 
