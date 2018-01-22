@@ -211,4 +211,4 @@ int do_huge_pmd_anonymous_page(struct vm_fault *vmf)
 }
 
 ```
-
+__handle_mm_fault 함수에서 pmd 가 비어있지 않고 사용중이며 pmd 가 rw bit 가 설정되어 있지 않을 경우에는 ...
