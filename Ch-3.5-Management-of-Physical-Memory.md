@@ -243,3 +243,357 @@ struct zone {
 }
 ```
 fragmentation 을 방지하기 위한 anti-fragmentation 기법으로 user 가 설정해 놓을 시, virtual zone 인 ZONE_MOVABLE 을 지정하여 하나의 zone 내에 MOVABLE 만 모아 관리 할 수 있도록 가상 ZONE 을 구성할 수 있으며, highest physical zone 에서 page 를 받아 ZONE_MOVABLE 을 구성한다. 
+
+## 3.5.2 Initializing the Zone and Node Data Structure
+kernel 이 booting 될 때, 각 page frame 들의 어디부터 어디까지가 각 zone 에 해당하는지, node 는 어느 page frame 까지 해당하는지 초기화 수행된다. kernel 이 초기화 되는 start_kernel 함수에서 호출되는 paging_init 함수에서 각 zone 의 경계설정하는 함수가 호출되며 zone_size_init 함수를 통해 ZONE_DMA, ZONE_DMA32, ZONE_NORMAL, ZONE_HIGHMEM 들중 현재 설정된 ZONE 들에 대한 경계 page frame 이 설정된다.
+```c 
+// arch/x86/mm/init_64.c
+void __init paging_init(void)
+{
+    sparse_memory_present_with_active_regions(MAX_NUMNODES);
+    sparse_init();
+
+    /*
+     * clear the default setting with node 0
+     * note: don't use nodes_clear here, that is really clearing when
+     *   numa support is not compiled in, and later node_set_state
+     *   will not set it back.
+     */
+    node_clear_state(0, N_MEMORY);
+    if (N_MEMORY != N_NORMAL_MEMORY)
+        node_clear_state(0, N_NORMAL_MEMORY);
+
+    zone_sizes_init(); 
+    // 각 zone 의 page frame 경계설정 및 free page list 구성 등 수행
+}
+
+// arch/x86/mm/init.c
+void __init zone_sizes_init(void)
+{
+    unsigned long max_zone_pfns[MAX_NR_ZONES];
+
+    memset(max_zone_pfns, 0, sizeof(max_zone_pfns));
+
+#ifdef CONFIG_ZONE_DMA
+    max_zone_pfns[ZONE_DMA]     = min(MAX_DMA_PFN, max_low_pfn);
+    // ZONE_DMA 경계 page frame 설정 
+    //  - max_low_pfn 은 setup_arch 에서 초기화된 end-of-memory
+#endif
+#ifdef CONFIG_ZONE_DMA32
+    max_zone_pfns[ZONE_DMA32]   = min(MAX_DMA32_PFN, max_low_pfn);
+    // ZONE_DMA32 경계 page frame 설정
+#endif
+    max_zone_pfns[ZONE_NORMAL]  = max_low_pfn;
+    // ZONE_NORMAL 경계 page frame 설정
+#ifdef CONFIG_HIGHMEM
+    max_zone_pfns[ZONE_HIGHMEM] = max_pfn;  
+#endif
+    
+    free_area_init_nodes(max_zone_pfns);
+    // zone 과 pglist_dat 초기화 (node, zone 초기화)
+}   
+```
+FIXME
+책에서 나온 node 별 page frame 분배 관련 필드인 early_node_map 는 bootmem 이 아닌 memblock 이 사용되며 [patch](https://patchwork.kernel.org/patch/1043952/) 되어 없어진 것으로 보인다. 각 zone 의 boundary 정보를 초기화 한 후, struct zone 과 struct pglist_data 구조체를 초기화하기 위해(node, zone 정보를 초기화 수행) free_area_init_nodes 함수가 수행된다. 
+```c
+static unsigned long __meminitdata arch_zone_lowest_possible_pfn[MAX_NR_ZONES];
+// zone 마다의 시작 page frame number
+static unsigned long __meminitdata arch_zone_highest_possible_pfn[MAX_NR_ZONES];
+// zone 마다의 끝 page frame number
+static unsigned long __meminitdata zone_movable_pfn[MAX_NUMNODES];
+// node 마다의 ZONE_MOVABLE 시작 page frame
+
+```
+먼저 kernel 에는 각 zone 들의 시작 start page frame number, end page frame number, movable zone start page frame 정보를 전역 변수로 위와 같이 가지고 있으며, free_area_init_nodes 함수를 통해 node, zone 관련 정볼르 초기화 해준다. 
+```c
+// node, zone 관련 구조체 초기화 함수 
+//  - max_zone_pfn : 각 zone 의 배열로 구성된 zoen 별 page  frame 끝 number
+void __init free_area_init_nodes(unsigned long *max_zone_pfn)
+{   
+    unsigned long start_pfn, end_pfn;
+    int i, nid;
+    
+    /* Record where the zone boundaries are */
+    memset(arch_zone_lowest_possible_pfn, 0,
+                sizeof(arch_zone_lowest_possible_pfn));
+    memset(arch_zone_highest_possible_pfn, 0,
+                sizeof(arch_zone_highest_possible_pfn));
+    // zone 별로 arch_zone_lowest_possible_pfn, arch_zone_highest_possible_pfn 
+    // 전역 변수를 두어 각 zone 의 start ~ end page frame 을 나타냄
+    start_pfn = find_min_pfn_with_active_regions();
+    // node 에서의 첫 page frame  
+    for (i = 0; i < MAX_NR_ZONES; i++) {
+        if (i == ZONE_MOVABLE)
+            continue;
+        
+        end_pfn = max(max_zone_pfn[i], start_pfn);
+        arch_zone_lowest_possible_pfn[i] = start_pfn;
+        arch_zone_highest_possible_pfn[i] = end_pfn;
+        
+        start_pfn = end_pfn;
+    }
+    // zone 별 start page frame, end page frame 초기화 
+    /* Find the PFNs that ZONE_MOVABLE begins at in each node */
+    memset(zone_movable_pfn, 0, sizeof(zone_movable_pfn));
+    find_zone_movable_pfns_for_nodes();
+    // ZONE_MOVABLE 의 start page frame 를 NODE 만큼 구성된 ZONE_MOVABLE 의
+    // 배열에 초기화 즉 node 별 ZONE_MOVABLE 의 시작 page frame 구함
+    /* Print out the zone ranges */
+    pr_info("Zone ranges:\n");
+    for (i = 0; i < MAX_NR_ZONES; i++) {
+        if (i == ZONE_MOVABLE)
+            continue;
+        pr_info("  %-8s ", zone_names[i]);
+        if (arch_zone_lowest_possible_pfn[i] ==
+                arch_zone_highest_possible_pfn[i])
+            pr_cont("empty\n");
+        else
+            pr_cont("[mem %#018Lx-%#018Lx]\n",
+                (u64)arch_zone_lowest_possible_pfn[i]
+                    << PAGE_SHIFT,
+                ((u64)arch_zone_highest_possible_pfn[i]
+                    << PAGE_SHIFT) - 1);
+    }
+    
+    /* Print out the PFNs ZONE_MOVABLE begins at in each node */
+    pr_info("Movable zone start for each node\n");
+    for (i = 0; i < MAX_NUMNODES; i++) {
+        if (zone_movable_pfn[i])
+            pr_info("  Node %d: %#018Lx\n", i, 
+                   (u64)zone_movable_pfn[i] << PAGE_SHIFT);
+    }
+    
+    /* Print out the early node map */
+    pr_info("Early memory node ranges\n");
+    for_each_mem_pfn_range(i, MAX_NUMNODES, &start_pfn, &end_pfn, &nid)
+        pr_info("  node %3d: [mem %#018Lx-%#018Lx]\n", nid,
+            (u64)start_pfn << PAGE_SHIFT,
+            ((u64)end_pfn << PAGE_SHIFT) - 1);
+
+    /* Initialise every node */
+    mminit_verify_pageflags_layout();
+    setup_nr_node_ids();
+    // 전역변수 nr_node_ids 에 node 개수정보 기록
+    for_each_online_node(nid) {
+        pg_data_t *pgdat = NODE_DATA(nid);
+        free_area_init_node(nid, NULL,
+                find_min_pfn_for_node(nid), NULL);
+        // node 별 struct 초기화함수
+        // find_min_pfn_for_node 그 node 의 사용가능 최소 page frame
+        //
+        /* Any memory on that node */
+        if (pgdat->node_present_pages)
+            node_set_state(nid, N_MEMORY);
+        // node 의 상태를 나타내는 배욜인 nodemask_t node_states[NR_NODE_STATES] 의
+        // 현재 NODE 에 N_MEMORY 즉 N_HIGH_MEMORY (같은 번호) 를 마킹하여 현재 node 에
+        // page 가 있음 즉 normal or high memory 가 있음을 나타냄 
+        check_for_memory(pgdat, nid);
+    }
+}
+```
+free_area_init_nodes 함수와 관련되어 책에서 나온 sort_node_map() 함수는 위와 같은 [patch](https://patchwork.kernel.org/patch/1043952/) 로 없어진 것으로 생각되어 pass 하고 kernel 내부의 sort 가있다는 것만 알고일단 지나감.(책에나온 kernel 이 lib/sort.c 위치에 heap sort implementation 을 제공하며 sort 라는 함수를 통해 사용하면 됨, 이외에도 alignment 검사 함수, swap 함수등 제공하고 sort 함수는 xfs, btrfs, perf tool 등등에서 사용되는 것으로 확인)  
+```c
+unsigned long __init find_min_pfn_with_active_regions(void)
+{   
+    return find_min_pfn_for_node(MAX_NUMNODES);
+}   
+
+/* Find the lowest pfn for a node */
+static unsigned long __init find_min_pfn_for_node(int nid)
+{
+    unsigned long min_pfn = ULONG_MAX;
+    unsigned long start_pfn;
+    int i;
+
+    for_each_mem_pfn_range(i, nid, &start_pfn, NULL, NULL)
+        min_pfn = min(min_pfn, start_pfn);
+    // nid 까지의 node 들 에서의 각 page frame 중 최소값을 구함
+    // MAX_NUMNODES 로 nid 가 설정 된 경우에는, 모든 node 들의 
+    // start page frame 중 최소값을 가져옴 
+    if (min_pfn == ULONG_MAX) {
+        pr_warn("Could not find start_pfn for node %d\n", nid);
+        return 0;
+    }
+
+    return min_pfn;
+}
+```
+위와 같이find_min_pfn_with_active_regions 함수를 통해 smallest usable page frame 즉 모든 node 들의 첫 page frame 중 가장 작은 page frame 번호를 가져와, 현재 초기화 하려는 node 의 zone 개수만큼 loop 돌며 arch_zone_lowest_possible_pfn 과 arch_zone_highest_possible_pfn 을 설정해주며, node 별 ZONE_MOVABLE 시작 page frame number 를 find_zone_movable_pfns_for_nodes 에서 zone_movable_pfn 에 설정해준다. (각 zone 의 시작, 끝주소, virtual zone 인 ZONE_MOVABLE 의 시작 주소 관련 필드들은 다 전역) 
+```c
+ */
+static void __init find_zone_movable_pfns_for_nodes(void)
+{
+    int i, nid; 
+    unsigned long usable_startpfn;
+    unsigned long kernelcore_node, kernelcore_remaining;
+    /* save the state before borrow the nodemask */
+    nodemask_t saved_node_state = node_states[N_MEMORY];
+    // node_states 즉 현재 node 에 movable zone 이 있는지, highmem zone 
+    // 까지 있는지, memory 자체가 없는지 등의 상태를 나타냄 
+    unsigned long totalpages = early_calculate_totalpages();
+    // 모든 node 의 전체 page frame 수를 가져옴
+    int usable_nodes = nodes_weight(node_states[N_MEMORY]);
+    // N_MEMORY 까지 있는지 즉, ZONE_NORMAL or ZONE_HIGHMEM 까지 있는지 검사 
+    // node 의 상태별 전체 node 의 정보를 나타내는 bitmap 인 nodemask_t 배열에 대해
+    // N_MEMORY state 에 대한 index  에 해당하는 bitmap  에 bit 설정된 node 가 몇개인지 
+    // 가져옴
+    struct memblock_region *r;
+
+    /* Need to find movable_zone earlier when movable_node is specified. */
+    find_usable_zone_for_movable(); 
+    // memory 를 가진 마지막 ZONE 의 index 를  movable_zone 아리는 전역 변수에 설정
+    /*
+     * If movable_node is specified, ignore kernelcore and movablecore
+     * options.
+     */
+    if (movable_node_is_enabled()) {
+        // kernel 옵션 CONFIG_MOVABLE_NODE 설정을 통해 movable_node_enabled 
+        // 가 설정되어 있는지 검사 
+        for_each_memblock(memory, r) {
+            // memblock 전체를 scan
+            if (!memblock_is_hotpluggable(r))
+                continue;
+            // memblock 영역의 hotplug 설정이 없다면 넘어감
+
+            nid = r->nid;
+    
+            usable_startpfn = PFN_DOWN(r->base);
+            zone_movable_pfn[nid] = zone_movable_pfn[nid] ?
+                min(usable_startpfn, zone_movable_pfn[nid]) :
+                usable_startpfn;
+            // hotplugging 기능 설정된 경우, 시작 page frame 을 
+            // zone_movable_pfn 에 저장
+        }
+
+        goto out2;
+    }
+    /*
+     * If kernelcore=mirror is specified, ignore movablecore option
+     */
+    if (mirrored_kernelcore) {
+        // v4.6 에 추가 address range memory mirroring 기법이 사용되는 지 검사
+        // 즉 kernel parameter 로 "kernelcore=mirror" 가 설정되어 있을경우에 
+        // 해당하며, ZONE_MOVABLE 영역은 mirroring 이 수행되지 않고, ZONE_NORMAL 등의 일반 
+        // 영역은 mirroring 이 수행되도록 함.
+        bool mem_below_4gb_not_mirrored = false;
+
+        for_each_memblock(memory, r) {
+            if (memblock_is_mirror(r))
+                continue;
+            // memblock 에서 mirror 가 설정되어 있는 부분 즉 ZONE_MOVABLE 에
+            // 해당되는 부분이면 넘어감     
+            nid = r->nid;
+
+            usable_startpfn = memblock_region_memory_base_pfn(r);
+            // mirror 가 설정되어 있지 않은 부분 즉 ZONE_MOVABLE 에 해당되어야 할
+            // 부분이라면 해당 memblock 의 base address 를 pf 단위 올림하여
+            if (usable_startpfn < 0x100000) {
+                // 1G 보다 아래에 있는 memblock 에 대해 ZONE_MOVABLE 속성이 
+                // 설정될 거라면... pass
+                mem_below_4gb_not_mirrored = true;
+                continue;
+            }
+
+            zone_movable_pfn[nid] = zone_movable_pfn[nid] ?
+                min(usable_startpfn, zone_movable_pfn[nid]) :
+                usable_startpfn;
+                // ZONE_MOVABLE 시작 page frame 설정
+        }
+
+        if (mem_below_4gb_not_mirrored)
+            pr_warn("This configuration results in unmirrored kernel memory.");
+
+        goto out2;
+    }
+
+    /*
+     * If movablecore=nn[KMG] was specified, calculate what size of
+     * kernelcore that corresponds so that memory usable for
+     * any allocation type is evenly spread. If both kernelcore
+     * and movablecore are specified, then the value of kernelcore
+     * will be used for required_kernelcore if it's greater than
+     * what movablecore would have allowed.
+     */
+    if (required_movablecore) {
+        // kernel parameter 로 movablecore 옵션이 사용된 경우
+        unsigned long corepages;
+
+        /*
+         * Round-up so that ZONE_MOVABLE is at least as large as what
+         * was requested by the user
+         */
+        // e.g. totalpages : 10 , MAX_ORDER_NR_PAGES : 2  
+        //        - 여기서 toal page 는 가용 모든 node 의 total paage
+        //      required_kernelcore  : 7
+        //      required_movablecore : 1
+        required_movablecore =
+            roundup(required_movablecore, MAX_ORDER_NR_PAGES);
+        // kernmel paramter 로 ZONE_MOVABLE 에 할당할 page 갯수를 1024 단위 올림  
+        //
+        // e.g. totalpages : 10 , MAX_ORDER_NR_PAGES : 2
+        //      required_movablecore : 4 
+        //      required_kernelcore  : 1
+        //
+        required_movablecore = min(totalpages, required_movablecore);
+        // e.g. totalpages : 10 , MAX_ORDER_NR_PAGES : 2
+        //      required_movablecore : 4
+       //      required_kernelcore  : 1
+        corepages = totalpages - required_movablecore;
+        // 전체 page frame 개수에서 요청된 movable page 빼고 얼마나?
+        // e.g. totalpages : 10 , MAX_ORDER_NR_PAGES : 2
+        //      required_movablecore : 4
+        //      corepages : 6 
+        //      required_kernelcore  : 6
+        required_kernelcore = max(required_kernelcore, corepages);
+        // 요청된 
+    }
+
+    /*
+     * If kernelcore was not specified or kernelcore size is larger
+     * than totalpages, there is no ZONE_MOVABLE.
+     */
+    if (!required_kernelcore || required_kernelcore >= totalpages)
+        goto out;
+
+    /* usable_startpfn is the lowest possible pfn ZONE_MOVABLE can be at */
+    usable_startpfn = arch_zone_lowest_possible_pfn[movable_zone];
+    // 일단 ZONE_MOVABLE 이 속해야 될 마지막 ZONE 에 대한 index 인 movable_zone 을 통해
+    // ZONE_MOVABLE 이 될 수 있는 첫 page frame 을 가져옴
+restart:
+    /* Spread kernelcore memory as evenly as possible throughout nodes */
+    kernelcore_node = required_kernelcore / usable_nodes;
+    // 모든 node 의 kernel memory page 가 될 page 들의 합인 required_kernelcore 에서 
+    // 현재 memory 가 있는 가용 node 인 usable_nodes 값을 나누어 kernel memory page 를 
+    // node 별로 몇개씩 분배하면 좋을지 결정 
+
+    // ...
+}
+```
+모든 node 들의 전체 paage frame 의 수를 가져와 totalpages 에 저장하고, 가용 memory 가 있는 node 의 수를 usable_nodes 에 넣는다. 이제부터 ZONE_MOVABLE 의 영역을 설정하기 위해 즉 ZONE_MOVABLE 의 시작 page frame 을 결정하기 위한 작업 시작하며
+ 먼저 2가지 경우의 수에 대하여 거른다. find_usable_zone_for_movable 함수를 통해 memory 를 가진 마지막 ZONE 의 index 를 movable_zone 이라는 전역 변수에 저장하고, 
+```C
+// ZONE_MOVABLE 이 들어갈 수 있게 맨 상위 ZONE 부터 가용 memory 가 있는 
+// ZONE 을 하나 만날때 까지 검색
+static void __init find_usable_zone_for_movable(void)
+{ 
+    int zone_index;
+    for (zone_index = MAX_NR_ZONES - 1; zone_index >= 0; zone_index--) {
+        // 전체 zone 을 순회
+        if (zone_index == ZONE_MOVABLE)
+            continue;
+        // virtual zone 은 넘어감
+        if (arch_zone_highest_possible_pfn[zone_index] >
+                arch_zone_lowest_possible_pfn[zone_index])
+            break; 
+            // memory 가 있는 zone 이라면 out
+    }
+  
+    VM_BUG_ON(zone_index == -1);
+    movable_zone = zone_index;
+    // 이렇게 고른 memory 가 있는 ZONE 을 통해 ZONE_MOVABLE 이 설정될 
+    // 물리 ZONE 을 가져옴
+} 
+```
+첫번 째 거르는 조건으로 CONFIG_MOVABLE_NODE 라는 옵션을 통해 하나의 논드에 그냥 ZONE_MOVABLE 다 때력박는 옵션 잇는지 검사한다. 옵셔설정이 되어 있다면 memory hot plugging 의 설정이 없다면 kernel memory 로 주어야 하므로(kernel memory 마음대로 껏다 켰다 하면안되서 그러듯), 넘어가고 아니면 ZONE_MOVABLE 의 시작 page frame 을 설정한다. 그 다음 거르는 조건으로 address range memory mirroring 기능이 설정되있는지 검사한다. [Address Range Memory Mirroring](https://www.fujitsu.com/jp/documents/products/software/os/linux/catalog/LinuxConJapan2016-Izumi.pdf) 은 user memory error 의 경우 단순히 process 를 종료해 버리면 되지만  kernel code execution 도중 발생 할 수 있는 error 는 전체 system 의 crash 를 유발할 수 있기 때문에 이에 대한 recovery path 를 제공하기 위해 kernel data write 시 mirroring 하는 기법으로 kernel v4.6 부터 address range mirroring 으로 도입된 kernel fault recovery path system 이다. 전체 memory 영역에 대해(user memory page, kernel memory page) 모두 mirroring 을 수행하는 것은 memory 소모량이 큰 단점이 있을 수 있으므로, kernel memory page 에 대하여만 mirroring 을 수행하며, 이를 위한 기법으로 기존의 ZONE_MOVABLE 을 사용한다. ZONE_MOVABLE 은 kernel boot parameter option 으로 "kernelcore=크기" 또는 "movablecore=크기" 옵션을 주어 생성한 ZONE_MOVABLE 에 user memory page 만 할당하며, ZONE_MOVABLE 이 아닌 기존의 ZONE 들에 kernel memory page 를 할당하게 된다. 이를 활용하여 "kernelcore=mirror" 를 kernel parameter 로 주어, non-mirrored memory range 를 zone_MOVABLE 영역에 놓아 kernel memory 에 대한 mirroring 만 독립적으로 수행이 될 수있도록 하는 기법이다. 따라서 mirror 가 설정되어 있다면 kernel memory page 로 사용해야 하므로 넘어가고 아니라면, ZONE_MOVABLE 의 start page frame 을 기록한다. 이제 걸렀으니 kernel parameter 로 ZONE_NORMAL 의 크기 or  ZONE_MOVABLE 이 아닌 부분의 크기가 미리 설정되어 있다면, 둘의 합이 전체 space 보다 작을 경우, kernel 이 사용 할 수 있도록 해주고, 전체 kernel memory page 를 가용 memory 가 있는 node 의 개수로 나누어 ZONE_MOVABLEDP 에 해당하지 않는 page 가 잘 분배되도록 하고,
+```c
+```
