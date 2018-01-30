@@ -9,9 +9,7 @@ struct zone {
     ...
 }
 ```
-
-node 내의 각 zone 별로 page 들을 관리하며 
-
+node 내의 각 zone 을 **struct zone** 통해 관리하며 **struct zone** 마다 order 별 할당가능한 free page 를 관리하는 **struct free_list** 를 가지고 있다. 
 ```c 
 struct free_area {
     struct list_head    free_list[MIGRATE_TYPES];
@@ -26,9 +24,7 @@ struct free_area {
     // 현재 order 의 모든 page type 들의 free page 의 수
 };
 ```
-
-연속적인 page 들을 나타내는 page block 별로 free_list 를 통해 관리되며 nr_free 를 통해 각 order 에 현재 몇개의 page block 이 사용가능한지 나타낸다. order 에 해당하는 free 한 연속적 물리 memory 공간이 연결되고 node 의 각 zone 마다 free_list 를 가지고 있으며 이 free memory 정보는 zone 의 allocation fallback list 를 통해 다른 node 의 zone 들과 연결된다. 현재 zone 의 free list 에 있는 page 들을 통해 memory 할당 불가능 할 시, fallback list 의 다른 zone 의 page 를 할당해주게 된다. 
-
+**struct free_area** 는 연속적인 page 들을 page block 별로 free_list 를 통해 관리하며 **nr_free** 를 통해 각 order 에 현재 몇개의 page block 이 사용가능한지 나타낸다. order 에 해당하는 free 한 연속적 물리 memory 공간이 연결되고 node 의 각 zone 마다 **free_list** 를 가지고 있으며 현재 zone 에서 page 할당이 불가능 할 시, **struct pglist_data** 의 node_zonelist 이름의 **struct zoneref** 에 설정된 **ZONELIST_FALLBACK** 또는 **ZONELIST_NOFALLBACK** 에 따라 각각 다른 node 에서 free page 를 할당받을 수 있다.
 ```c
 // performance 이유로 각 node 는 node 별 CPU 에 해당하는 local node 에 memory 를 
 // 할당하려 하지만 local 에 할당이 실패할 경우를 대비하여 memory allocation 을 위한 
@@ -124,8 +120,7 @@ struct zonelist {
 ```
 
 ## 3.5.2 Avoiding Fragmentation
-kernel 은 fragmentation 을 피하기 위해 defragmentation, anti-fragmentation 의 방법을 사용한다. defragmentation 은 kcompactd 같은 kernel thread 에 의해 migrate scanner, free scanner 가 각각 memory 영역의 bottom, top 영역에서 부터 scan 을 수행해 page 를 migration 해줌으로써 연속적인 영역을 확보하는 것이고, anti-fragmentation 은 page 가 user domain 의 page, kernel domain 의 page 가 있기 때문에 kernel domain 의 page 의 경우엔 위치가 고정되어 migration 을 수행할 수 없으므로 애초에 user domain 의 page, kernel domain 의 page 를 각각 따로 관리하는 것이다. 즉. defragmentation 은 fragmentation 이 일어났을 때의 치료라고 볼 수 있고, anti-fragmentation 은 fragmentation 을 미연에 방지하기 위한 예방이라고 볼 수 있다. 이렇게 page 의 종류는 page table 을 통해 접근되는 user memory 인가, direct mapping 을 통해 접근되는 kernel memory 인가 등의 할당된 page 속성에 따라 아래와 같은 MIGRATE TYPE으로 나뉘어 진다. 
-
+kernel 은 fragmentation 을 피하기 위해 defragmentation, anti-fragmentation 의 방법을 사용한다. defragmentation 은 kcompactd 같은 kernel thread 에 의해 migrate scanner, free scanner 가 각각 memory 영역의 bottom, top 영역에서 부터 scan 을 수행해 page 를 migration 해줌으로써 연속적인 영역을 확보하는 것이고, anti-fragmentation 은 page 가 user domain 의 page, kernel domain 의 page 가 있기 때문에 kernel domain 의 page 의 경우엔 위치가 고정되어 migration 을 수행할 수 없으므로 애초에 user domain 의 page, kernel domain 의 page 를 각각 따로 관리하는 것이다. 즉. defragmentation 은 fragmentation 이 일어났을 때의 치료라고 볼 수 있고, anti-fragmentation 은 fragmentation 을 미연에 방지하기 위한 예방이라고 볼 수 있다. 
 ```c
 enum {
     MIGRATE_UNMOVABLE,
@@ -153,9 +148,7 @@ enum {
     MIGRATE_TYPES
 };  
 ```
-
-각 migration type 별로 free list 를 가지며 할당하려는 page block type 에 order 를 만족하는 page 가 없을 때, 다른 migration type 에 속한 page block 으로부터 page 를 받아오게 되며(fallback) 아래와 같은 순서로 fallback 이 된다. 
-
+page 는 종류에 따라 나뉠 수있는데, page table, slab cache 등의 고정된 위치의 migration 이 될 수 없는 kernel page 들은**MIGRATE_UNMOVABLE** 에 속하고, page table 을 통해 mapping 되어 단순 기존 page 의 내용을 복사하고, pte 의 mapping 정보를 바꾸어 줌으로써 migration 가능한 user page 는 **MIGRATE_MOVABLE** 에 속한다. 이외에도 CMA 할당자에서 사용하는 **MIGRATE_CMA**,  kcompactd 에 의해 migration 수행하는 작업 등 LRU 에서 page 를 분리해야 할 필요가 있을 시, 사용하기위한 **MIGRATE_ISOLATE**, 지금은 **MIGRATE_UNMOVABLE** 처럼 migration 될 수 없지만 page 회수 후 가능 한 **MIGRATE_RECLAIMABLE** 등이 있다. 
 ```c
 // 각 MIGRATETYPE 별 해당 free list 에서 page 를 얻을 수 없을 시, 
 // 다른 MIGRATETYPE 에서 받아오게 되는 순서(fallback list)
@@ -171,9 +164,7 @@ static int fallbacks[MIGRATE_TYPES][4] = {
 #endif
 };
 ```
-
-migration type 에 속한 하나의 page block 크기는 아래와 같은 크기로 구성된다. 
-
+**stuct zone** 내에 각 migration type 별로 free list 를 가지며 할당하려는 page block type 에 order 를 만족하는 page 가 없을 때, 다른 migration type 에 속한 page block 으로부터 page 를 받아오게 되며(fallback) 위와 같은 **fallbacks** 에 명시된 순서로 각 migrate type 에 따라 다른 순서로 fallback 이 진행된다. 
 ```c
 #ifdef CONFIG_HUGETLB_PAGE
          
@@ -197,9 +188,7 @@ extern unsigned int pageblock_order;
 
 #define pageblock_nr_pages  (1UL << pageblock_order)
 ```
-
-kernel 은 memory allocation 시에 gfp lag 에 설정된 allocation mask 를 통해 어느 migration type 의 free list 에 할당 요청을 할지 구분한다. __GFP_MOVABLE, __GFP_RECLAIMABLE 을 통해 type 을 알 수 있다.
-
+migration type 에 속한 하나의 page block 크기는 **pageblock_order** 와 같은 크기로 즉 order 9 이므로 base page 512 개로 구성된다.(2MB)  
 ```c
 #define ___GFP_MOVABLE      0x08u 
 // movable type 의 free_list 에 할당 요청
@@ -209,9 +198,8 @@ kernel 은 memory allocation 시에 gfp lag 에 설정된 allocation mask 를 �
 #define __GFP_MOVABLE   ((__force gfp_t)___GFP_MOVABLE) 
 #define __GFP_RECLAIMABLE ((__force gfp_t)___GFP_RECLAIMABLE)
 ```
-
-__GFP_MOVABLE 일 경우 MIGRATE_MOVABLE, __GFP_RECLAIMABLE 일 경우 MIGRATE_RECLAIMABLE 로 인지하며 둘다 설정되어 있지 않다면 MIGRATE_UNMOVABLE 로 인식한다. 
-
+kernel 은 memory allocation 시에 gfp lag 에 설정된 allocation mask 를 통해 free page 를 할당받아야 할 때 어느 migration type 의 free list 에 할당 요청을 할지 구분하게 되며. **__GFP_MOVABLE**, **__GFP_RECLAIMABLE** 을 통해 migrate type 을 알 수 있다.(gfp 란 get free page 의 약자이다.)
+ 
 ```c
 // memory 할당 요청이 어느 migration type 에 해당되어야 하는지 확인
 static inline int gfpflags_to_migratetype(const gfp_t gfp_flags)
@@ -229,11 +217,7 @@ static inline int gfpflags_to_migratetype(const gfp_t gfp_flags)
     // MOVABLE 또는 RECLAIMABLE 인지 검사
 }
 ```
-zone 의 이러한 pageblock_nr_page 크기의 page block 들의 migrate type 을 관리하기 위해 pageblock_flags 필드를 가지고 있으며 ... 
-zone 을 구성하는 type 별 page block 들은 kernel initialization 시에 구성된다.
-
-FIXME
-여기서 pageblock_flags 라는 필드가 각 page block 이 어떤 zone 에속하는 지에 대한 정보를 unsinged int 하나로 표현한다고? 말이되나?
+**gfpflags_to_migratetype** 함수에서 통해 현재의 gfp flag 에 어느 migrate type 에서 free page 를 구하라고 설정해 놓았는지 구할 수 있다.. **__GFP_MOVABLE** 일 경우 MIGRATE_MOVABLE, **__GFP_RECLAIMABLE** 일 경우 **MIGRATE_RECLAIMABLE** 로 인지하며 둘다 설정되어 있지 않다면 **MIGRATE_UNMOVABLE** 로 인식한다.
 
 ```c
 struct zone {
@@ -242,10 +226,13 @@ struct zone {
      ...
 }
 ```
-fragmentation 을 방지하기 위한 anti-fragmentation 기법으로 user 가 설정해 놓을 시, virtual zone 인 ZONE_MOVABLE 을 지정하여 하나의 zone 내에 MOVABLE 만 모아 관리 할 수 있도록 가상 ZONE 을 구성할 수 있으며, highest physical zone 에서 page 를 받아 ZONE_MOVABLE 을 구성한다. 
+**struct zone**  은 **pageblock_nr_page** 크기의 page block 들의 migrate type 을 관리하기 위해 **pageblock_flags** 필드를 가지고 있으며 zone 을 구성하는 migration type 별 page block 들의 상태가 **pageblock_flags** 에 kernel initialization 시에 구성된다.
+**FIXME**
+여기서 **pageblock_flags** 라는 필드가 각 page block 이 어떤 zone 에속하는 지에 대한 정보를 unsinged int 하나로 표현한다고? 말이되나?
+또한 **ZONE_DMA**, **ZONE_NORMAL**, **ZONE_HIGHMEM** 등 외에도 fragmentation 을 방지하기 위한 anti-fragmentation 기법으로 user 가 설정할 수 있는 **ZONE_MOVABLE** 이 있는데 설정해 놓을 시, virtual zone 인 **ZONE_MOVABLE** 을 지정하여 하나의 zone 내에 **MIGRATE_MOVABLE** page 만 모아 관리 할 수 있도록 virtual zone 을 구성할 수 있으며,  highest physical zone 에서 page 를 받아 **ZONE_MOVABLE** 을 구성한다. 즉 **ZONE_MOVABLE** 은 현재 물리 zone 들중 가장 상위 zone 부터 구성된다.
 
 ## 3.5.2 Initializing the Zone and Node Data Structure
-kernel 이 booting 될 때, 각 page frame 들의 어디부터 어디까지가 각 zone 에 해당하는지, node 는 어느 page frame 까지 해당하는지 초기화 수행된다. kernel 이 초기화 되는 start_kernel 함수에서 호출되는 paging_init 함수에서 각 zone 의 경계설정하는 함수가 호출되며 zone_size_init 함수를 통해 ZONE_DMA, ZONE_DMA32, ZONE_NORMAL, ZONE_HIGHMEM 들중 현재 설정된 ZONE 들에 대한 경계 page frame 이 설정된다.
+
 ```c 
 // arch/x86/mm/init_64.c
 void __init paging_init(void)
@@ -293,8 +280,9 @@ void __init zone_sizes_init(void)
     // zone 과 pglist_dat 초기화 (node, zone 초기화)
 }   
 ```
-FIXME
-책에서 나온 node 별 page frame 분배 관련 필드인 early_node_map 는 bootmem 이 아닌 memblock 이 사용되며 [patch](https://patchwork.kernel.org/patch/1043952/) 되어 없어진 것으로 보인다. 각 zone 의 boundary 정보를 초기화 한 후, struct zone 과 struct pglist_data 구조체를 초기화하기 위해(node, zone 정보를 초기화 수행) free_area_init_nodes 함수가 수행된다. 
+kernel 이 booting 될 때, 각 page frame 들의 어디부터 어디까지가 각 zone 에 해당하는지, node 는 어느 page frame 까지 해당하는지 초기화 수행된다. kernel 이 초기화 되는 **start_kernel** 함수에서 호출되는 **paging_init** 함수에서 각 zone 의 경계설정하는 함수인 **zone_size_init** 함수가 호출되며 이를 통해 **ZONE_DMA**, **ZONE_DMA32**, **ZONE_NORMAL**, **ZONE_HIGHMEM** 들 중 현재 설정된 ZONE 들에 대한 경계 page frame 을 설정한다.
+책에서 나온 node 별 page frame 분배 관련 필드인 **early_node_map** 는 bootmem 이 아닌 memblock 이 사용되며 [patch](https://patchwork.kernel.org/patch/1043952/) 되어 없어진 것으로 보인다. 각 zone 의 boundary 정보를 초기화 한 후, **struct zone **과 **struct pglist_data** 구조체를 초기화하기 위해(node, zone 정보를 초기화 수행) **free_area_init_nodes** 함수가 수행된다. 
+
 ```c
 static unsigned long __meminitdata arch_zone_lowest_possible_pfn[MAX_NR_ZONES];
 // zone 마다의 시작 page frame number
@@ -304,7 +292,8 @@ static unsigned long __meminitdata zone_movable_pfn[MAX_NUMNODES];
 // node 마다의 ZONE_MOVABLE 시작 page frame
 
 ```
-먼저 kernel 에는 각 zone 들의 시작 start page frame number, end page frame number, movable zone start page frame 정보를 전역 변수로 위와 같이 가지고 있으며, free_area_init_nodes 함수를 통해 node, zone 관련 정볼르 초기화 해준다. 
+먼저 kernel 에는 각 zone 들의 시작 page frame number 를 의미하는 **arch_zone_lowest_possible_pfn**, 각 zone 들의 끝 page frame number 를 의미하는 **arch_zone_highest_possible_pfn**, movable zone 이 있을 시 movable zone 의 시작 page frame number 를 의미하는 **zone_movable_pfn** 정보를 전역 변수로 가지고 있으며, **free_area_init_nodes** 함수를 통해 node, zone 관련 정보를 초기화 해준다. 
+
 ```c
 // node, zone 관련 구조체 초기화 함수 
 //  - max_zone_pfn : 각 zone 의 배열로 구성된 zoen 별 page  frame 끝 number
@@ -391,7 +380,8 @@ void __init free_area_init_nodes(unsigned long *max_zone_pfn)
     }
 }
 ```
-free_area_init_nodes 함수와 관련되어 책에서 나온 sort_node_map() 함수는 위와 같은 [patch](https://patchwork.kernel.org/patch/1043952/) 로 없어진 것으로 생각되어 pass 하고 kernel 내부의 sort 가있다는 것만 알고일단 지나감.(책에나온 kernel 이 lib/sort.c 위치에 heap sort implementation 을 제공하며 sort 라는 함수를 통해 사용하면 됨, 이외에도 alignment 검사 함수, swap 함수등 제공하고 sort 함수는 xfs, btrfs, perf tool 등등에서 사용되는 것으로 확인)  
+free_area_init_nodes 함수와 관련되어 책에서 나온 sort_node_map() 함수는 위와 같은 [patch](https://patchwork.kernel.org/patch/1043952/) 로 없어진 것으로 생각되어 pass 하고 kernel 내부의 sort 가있다는 것만 알고 해당 부분은 넘어간다.(책에나온 kernel 이 lib/sort.c 위치에 heap sort implementation 을 제공하며 sort 라는 함수를 통해 사용하면 됨, 이외에도 alignment 검사 함수, swap 함수등 제공하고 sort 함수는 xfs, btrfs, perf tool 등등에서 사용되는 것으로 확인)  
+각 node 의 시작과 끝 page frame number 를 의미하는 arch_zone_lowest_possible_pfn 과 **arch_zone_highest_possible_pfn** 을 
 ```c
 unsigned long __init find_min_pfn_with_active_regions(void)
 {   
@@ -569,8 +559,7 @@ restart:
     // ...
 }
 ```
-모든 node 들의 전체 paage frame 의 수를 가져와 totalpages 에 저장하고, 가용 memory 가 있는 node 의 수를 usable_nodes 에 넣는다. 이제부터 ZONE_MOVABLE 의 영역을 설정하기 위해 즉 ZONE_MOVABLE 의 시작 page frame 을 결정하기 위한 작업 시작하며
- 먼저 2가지 경우의 수에 대하여 거른다. find_usable_zone_for_movable 함수를 통해 memory 를 가진 마지막 ZONE 의 index 를 movable_zone 이라는 전역 변수에 저장하고, 
+모든 node 들의 전체 paage frame 의 수를 가져와 totalpages 에 저장하고, 가용 memory 가 있는 node 의 수를 usable_nodes 에 넣는다. 이제부터 ZONE_MOVABLE 의 영역을 설정하기 위해 즉 ZONE_MOVABLE 의 시작 page frame 을 결정하기 위한 작업 시작하며 먼저 2가지 경우의 수에 대하여 거른다. find_usable_zone_for_movable 함수를 통해 memory 를 가진 마지막 ZONE 의 index 를 movable_zone 이라는 전역 변수에 저장한 후, 첫번 째 거르는 조건으로 CONFIG_MOVABLE_NODE 라는 옵션을 통해 하나의 노드에 그냥 ZONE_MOVABLE 다 때력박는 옵션 잇는지 검사한다. 옵션설정이 되어 있다면 memory hot plugging 의 설정이 없다면 kernel memory 로 주어야 하므로(kernel memory 마음대로 껏다 켰다 하면안되서 그러듯), 넘어가고 아니면 ZONE_MOVABLE 의 시작 page frame 을 설정한다. 그 다음 거르는 조건으로 address range memory mirroring 기능이 설정되있는지 검사한다. [Address Range Memory Mirroring](https://www.fujitsu.com/jp/documents/products/software/os/linux/catalog/LinuxConJapan2016-Izumi.pdf) 은 user memory error 의 경우 단순히 process 를 종료해 버리면 되지만  kernel code execution 도중 발생 할 수 있는 error 는 전체 system 의 crash 를 유발할 수 있기 때문에 이에 대한 recovery path 를 제공하기 위해 kernel data write 시 mirroring 하는 기법으로 kernel v4.6 부터 address range mirroring 으로 도입된 kernel fault recovery path system 이다. 전체 memory 영역에 대해(user memory page, kernel memory page) 모두 mirroring 을 수행하는 것은 memory 소모량이 큰 단점이 있을 수 있으므로, kernel memory page 에 대하여만 mirroring 을 수행하며, 이를 위한 기법으로 기존의 ZONE_MOVABLE 을 사용한다. ZONE_MOVABLE 은 kernel boot parameter option 으로 "kernelcore=크기" 또는 "movablecore=크기" 옵션을 주어 생성한 ZONE_MOVABLE 에 user memory page 만 할당하며, ZONE_MOVABLE 이 아닌 기존의 ZONE 들에 kernel memory page 를 할당하게 된다. 이를 활용하여 "kernelcore=mirror" 를 kernel parameter 로 주어, non-mirrored memory range 를 zone_MOVABLE 영역에 놓아 kernel memory 에 대한 mirroring 만 독립적으로 수행이 될 수있도록 하는 기법이다. 따라서 mirror 가 설정되어 있다면 kernel memory page 로 사용해야 하므로 넘어가고 아니라면, ZONE_MOVABLE 의 start page frame 을 기록한다. 이제 걸렀으니 kernel parameter 로 ZONE_NORMAL 의 크기 or  ZONE_MOVABLE 이 아닌 부분의 크기가 미리 설정되어 있다면, 둘의 합이 전체 space 보다 작을 경우, kernel 이 사용 할 수 있도록 해주고, 전체 kernel memory page 를 가용 memory 가 있는 node 의 개수로 나누어 ZONE_MOVABLEDP 에 해당하지 않는 page 가 잘 분배되도록 하고,
 ```C
 // ZONE_MOVABLE 이 들어갈 수 있게 맨 상위 ZONE 부터 가용 memory 가 있는 
 // ZONE 을 하나 만날때 까지 검색
@@ -594,6 +583,6 @@ static void __init find_usable_zone_for_movable(void)
     // 물리 ZONE 을 가져옴
 } 
 ```
-첫번 째 거르는 조건으로 CONFIG_MOVABLE_NODE 라는 옵션을 통해 하나의 논드에 그냥 ZONE_MOVABLE 다 때력박는 옵션 잇는지 검사한다. 옵셔설정이 되어 있다면 memory hot plugging 의 설정이 없다면 kernel memory 로 주어야 하므로(kernel memory 마음대로 껏다 켰다 하면안되서 그러듯), 넘어가고 아니면 ZONE_MOVABLE 의 시작 page frame 을 설정한다. 그 다음 거르는 조건으로 address range memory mirroring 기능이 설정되있는지 검사한다. [Address Range Memory Mirroring](https://www.fujitsu.com/jp/documents/products/software/os/linux/catalog/LinuxConJapan2016-Izumi.pdf) 은 user memory error 의 경우 단순히 process 를 종료해 버리면 되지만  kernel code execution 도중 발생 할 수 있는 error 는 전체 system 의 crash 를 유발할 수 있기 때문에 이에 대한 recovery path 를 제공하기 위해 kernel data write 시 mirroring 하는 기법으로 kernel v4.6 부터 address range mirroring 으로 도입된 kernel fault recovery path system 이다. 전체 memory 영역에 대해(user memory page, kernel memory page) 모두 mirroring 을 수행하는 것은 memory 소모량이 큰 단점이 있을 수 있으므로, kernel memory page 에 대하여만 mirroring 을 수행하며, 이를 위한 기법으로 기존의 ZONE_MOVABLE 을 사용한다. ZONE_MOVABLE 은 kernel boot parameter option 으로 "kernelcore=크기" 또는 "movablecore=크기" 옵션을 주어 생성한 ZONE_MOVABLE 에 user memory page 만 할당하며, ZONE_MOVABLE 이 아닌 기존의 ZONE 들에 kernel memory page 를 할당하게 된다. 이를 활용하여 "kernelcore=mirror" 를 kernel parameter 로 주어, non-mirrored memory range 를 zone_MOVABLE 영역에 놓아 kernel memory 에 대한 mirroring 만 독립적으로 수행이 될 수있도록 하는 기법이다. 따라서 mirror 가 설정되어 있다면 kernel memory page 로 사용해야 하므로 넘어가고 아니라면, ZONE_MOVABLE 의 start page frame 을 기록한다. 이제 걸렀으니 kernel parameter 로 ZONE_NORMAL 의 크기 or  ZONE_MOVABLE 이 아닌 부분의 크기가 미리 설정되어 있다면, 둘의 합이 전체 space 보다 작을 경우, kernel 이 사용 할 수 있도록 해주고, 전체 kernel memory page 를 가용 memory 가 있는 node 의 개수로 나누어 ZONE_MOVABLEDP 에 해당하지 않는 page 가 잘 분배되도록 하고,
+
 // ...
 ## 3.5.4 Allocator API
