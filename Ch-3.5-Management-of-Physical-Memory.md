@@ -413,7 +413,6 @@ static unsigned long __init find_min_pfn_for_node(int nid)
 **find_min_pfn_for_node** 함수를 통해 초소 page frame 번호를 구함. 
 
 ```c
- */
 static void __init find_zone_movable_pfns_for_nodes(void)
 {
     int i, nid; 
