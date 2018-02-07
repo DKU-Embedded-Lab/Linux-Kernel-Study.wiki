@@ -281,7 +281,7 @@ void __init zone_sizes_init(void)
 }   
 ```
 kernel 이 booting 될 때, 각 page frame 들의 어디부터 어디까지가 각 zone 에 해당하는지, node 는 어느 page frame 까지 해당하는지 초기화 수행된다. kernel 이 초기화 되는 **start_kernel** 함수에서 호출되는 **paging_init** 함수에서 각 zone 의 경계설정하는 함수인 **zone_size_init** 함수가 호출되며 이를 통해 **ZONE_DMA**, **ZONE_DMA32**, **ZONE_NORMAL**, **ZONE_HIGHMEM** 들 중 현재 설정된 ZONE 들에 대한 경계 page frame 을 설정한다.
-책에서 나온 node 별 page frame 분배 관련 필드인 **early_node_map** 는 bootmem 이 아닌 memblock 이 사용되며 [patch](https://patchwork.kernel.org/patch/1043952/) 되어 없어진 것으로 보인다. 각 zone 의 boundary 정보를 초기화 한 후, **struct zone **과 **struct pglist_data** 구조체를 초기화하기 위해(node, zone 정보를 초기화 수행) **free_area_init_nodes** 함수가 수행된다. 
+책에서 나온 node 별 page frame 분배 관련 필드인 **early_node_map** 는 bootmem 이 아닌 memblock 이 사용되며 [patch](https://patchwork.kernel.org/patch/1043952/) 되어 없어진 것으로 보인다. 각 zone 의 boundary 정보를 초기화 한 후, **struct zone**과 **struct pglist_data** 구조체를 초기화하기 위해(node, zone 정보를 초기화 수행) **free_area_init_nodes** 함수가 수행된다. 
 
 ```c
 static unsigned long __meminitdata arch_zone_lowest_possible_pfn[MAX_NR_ZONES];
