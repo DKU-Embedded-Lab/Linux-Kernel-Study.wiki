@@ -231,7 +231,7 @@ struct zone {
 여기서 **pageblock_flags** 라는 필드가 각 page block 이 어떤 zone 에속하는 지에 대한 정보를 unsinged int 하나로 표현한다고? 말이되나?
 또한 **ZONE_DMA**, **ZONE_NORMAL**, **ZONE_HIGHMEM** 등 외에도 fragmentation 을 방지하기 위한 anti-fragmentation 기법으로 user 가 설정할 수 있는 **ZONE_MOVABLE** 이 있는데 설정해 놓을 시, virtual zone 인 **ZONE_MOVABLE** 을 지정하여 하나의 zone 내에 **MIGRATE_MOVABLE** page 만 모아 관리 할 수 있도록 virtual zone 을 구성할 수 있으며,  highest physical zone 에서 page 를 받아 **ZONE_MOVABLE** 을 구성한다. 즉 **ZONE_MOVABLE** 은 현재 물리 zone 들중 가장 상위 zone 부터 구성된다.
 
-## 3.5.2 Initializing the Zone and Node Data Structure
+## 3.5.3 Initializing the Zone and Node Data Structure
 
 ```c 
 // arch/x86/mm/init_64.c
