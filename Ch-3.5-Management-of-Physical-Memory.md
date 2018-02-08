@@ -609,3 +609,191 @@ void __paginginit free_area_init_node(int nid, unsigned long *zones_size,
 **free_area_init_node** 함수를 통해 위의 **free_area_init_nodes** 에서 설정한 page frame 경계들을 기반으로 각 node 의 **struct zone**, **struct pglist_data** 를 초기화 수행. **struct pglist_data** 에 node id, node 의 시작 page frame, cpu set 등을 초기화 하고 **get_pfn_range_for_nid** 함수에서 현재 node 의 start page frame, end page frame 을 가져오며, **calculate_node_tatalpages** 함수를 통해 각 **struct zone** 에 존재할 수있는 hole page 들을 포함한 전체 page 의 수인 **spanned_page**, hole page 들을 제외한 page 들 의수인 **present_pages** 등의 정보를 초기화 해준다. **alloc_node_mem_map** 함수를 통해 node 내의 page frame 개수만큼 page descriptor 들인 **struct page** 들을 초기화 해주며, **free_area_init_core** 함수를 통해 **struct pglist_data** 의 hugepage split queue (**split_queue**), numa balancing 정보, wait queue 들(swapper thread 의 wait queue 인 **kswapd_wait**, page allocation 을 대기중인 task 의 wait queue 인 **pfmemalloc_wait** ...) 초기화, **init_currently_empty_zone** 함수를 통해 zone 의 migrate type 별 **free_area** 초기화, **set_pageblock_order** 함수에서 통해 zone 별 per-CPU cache 인 **per_cpu_pageset** 초기화, 각 zone 별 reserved page frame(**struct page** 배열을 위한 page frame, dma 를 위한 page frame)을 제외한 free page frame 정보 초기화 및 **memmap_init** 함수에서 zone 에 해당하는 **struct page** 초기화 등의 작업을 수행해 준다. 
 
 ## 3.5.4 Allocator API
+buddy 에 의하여 2^n 단위의 page 가 할당되고 더 작은 단위의 할당은 slab 에 의해 할당되며 page 를 할당/해제하는 API 는 아래와 같은 것들이 있다.
+* **alloc_page, get_zeroed_page, __get_free_page, __get_dma_pages, page_cache_alloc, page_cache_alloc_cold** ...
+* **free_page, __free_page, free_pages** ...
+
+page 할당 API 들은 모두 **__alloc_pages_nodemask** 함수를 호출하게 되고, page 해제 API들은 모두 free_pages 를 호출하게 된다. 또한 buddy system function 기반이지만 buddy system 에는 속하지 않는 할당 함수로 **vmalloc** 도 있으며 연속되지 않은 물리 메모리 공간을 연속적인 kernel virtual address 에 mapping 하여 관리하기 위해 사용된다. 또한 **kmalloc** 을 통해 기본 page size 보다 작은 크기에 대해 할당을 해줄 수도 있다. 
+page 를 할당 받을 때, 물리 memory 에서 할당 받을 page frame 의 위치 및 종류에 대한 정보(ZONE, MIGRATE type)들 과 page 할당 요청이 어떻게 처리되어야 할지에 대한 정보(page 할당에 대한 정보 즉 할당 요청중 선점 가능한지... zeroed page 가 필요한건지... 현재 node ) 나타내기 위해 gfp(get free pages 의 약자.) 등을 나타내기 위해 gfp flag 가 사용된다.  
+```c
+#define ___GFP_DMA      0x01u 
+// ZONE_DMA 영역에 할당 요청함
+#define ___GFP_HIGHMEM      0x02u 
+// ZONE_HIGHMEM 영역에 할당 요청함
+#define ___GFP_DMA32        0x04u 
+// ZONE_DMA32 영역에 할당 요청함
+#define ___GFP_MOVABLE      0x08u 
+// ZONE_MOVABLE 이 이용가능하다면 이 영역에 할당 요청한다
+// page migration 가능하도록 할당 요청
+#define ___GFP_RECLAIMABLE  0x10u 
+// 회수 가능한 page 로 할당 요청 
+// ...
+```
+할당 위치 및 종류를 나타내는 기본 gfp flag 들은 위와 같은 것들이 있다.
+```c
+#define ___GFP_DMA      0x01u 
+// ZONE_DMA 영역에 할당 요청함
+#define ___GFP_HIGHMEM      0x02u 
+// ZONE_HIGHMEM 영역에 할당 요청함
+#define ___GFP_DMA32        0x04u 
+// ZONE_DMA32 영역에 할당 요청함
+#define ___GFP_MOVABLE      0x08u 
+// MOVABLE page block 의 free_list 에서 할당 요청
+#define ___GFP_RECLAIMABLE  0x10u 
+// RECLAIMABLE page block 의 free_list 에서 할당 요청
+#define ___GFP_HIGH     0x20u
+// 현재 page 요청이 되게 중요함(우선순위 높음)
+// 이거 안되면 system crash 날지도 모름
+#define ___GFP_IO       0x40u
+// page 요청 중, I/O 가능 e.g. swap 가능
+#define ___GFP_FS       0x80u
+// VFS 연산 가능
+#define ___GFP_COLD     0x100u 
+// CPU cache 에 있지 않은 cold page 가 필요함
+#define ___GFP_NOWARN       0x200u 
+// page 할당 실패해도 warning 띄우지 않음
+#define ___GFP_REPEAT       0x400u 
+// 실패시 몇번 더 할당 시도해보다 말음
+#define ___GFP_NOFAIL       0x800u
+// 실패시 성공할 때 까지 계속 시도
+#define ___GFP_NORETRY      0x1000u 
+// 실패시 재시도 안함
+#define ___GFP_MEMALLOC     0x2000u 
+// 비상 예약 영역을 사용하여 할당해도 되도록 허용 
+// 즉 모든 memory 영역 사용 허용
+#define ___GFP_COMP     0x4000u
+// 연속된 compound page 로 할당해야 한다. e.g. THP
+#define ___GFP_ZERO     0x8000u
+// 0 으로 초기화된 page 필요함
+#define ___GFP_NOMEMALLOC   0x10000u
+// 비상 예약 영역에서 할당을 못하도록함
+#define ___GFP_HARDWALL     0x20000u 
+// process 가 assign 된 CPU 에 해당하는 NODE 
+// 에서만 page 할당 가능
+#define ___GFP_THISNODE     0x40000u 
+// 지정된 node 에서만 할당 허용 즉 fal back 안됨
+#define ___GFP_ATOMIC       0x80000u 
+// page 요청을 page 회수, sleep 등 허용안되고 
+// 높은 우선순위로 처리한다.
+#define ___GFP_ACCOUNT      0x100000u 
+// kmemcg 의 통제 안받고 page 할당되도록 허용
+// (memory control group)
+#define ___GFP_NOTRACK      0x200000u 
+// kmemcheck 를 통한 디버그 트래킹 허용 안함.
+#define ___GFP_DIRECT_RECLAIM   0x400000u 
+// page 요청시 실패할 경우, direct reclaim 하여 
+// 할당 요청시 바로 free page 확보해주고 현재 요청 처리한다. 
+#define ___GFP_WRITE        0x800000u
+// dirty page 할당 요청 
+#define ___GFP_KSWAPD_RECLAIM   0x1000000u 
+// page 할당 시, WMARK_LOW 에 접근하는 경우 kswapd 를 깨워 WMARK_HIGH 에 
+// 도달할 때 까지 page 회수하도록 함. 
+// ...
+```
+또한 page 요청 시, 어떻게 동작할 것인지 제한 또는 설정하는 기본 gfp flag 등에는 위와 같은 것들이 있다. 
+```c
+#define GFP_ATOMIC  (__GFP_HIGH|__GFP_ATOMIC|__GFP_KSWAPD_RECLAIM) 
+// 메모리가 있으면 할당, 없으면 NULL, 휴면불가능
+#define GFP_KERNEL  (__GFP_RECLAIM | __GFP_IO | __GFP_FS) 
+// kernel memory 를 위한 page 를 할당한다.
+// page 요청이 실패하게 되면 kswapd 또는 kcompactd 에 의해 page 를 확보하며 
+// page 할당 도중 IO 수행 및 VFS 관련 call 호출이 가능하다.
+#define GFP_KERNEL_ACCOUNT (GFP_KERNEL | __GFP_ACCOUNT)
+#define GFP_NOWAIT  (__GFP_KSWAPD_RECLAIM)
+#define GFP_NOIO    (__GFP_RECLAIM)
+#define GFP_NOFS    (__GFP_RECLAIM | __GFP_IO)
+#define GFP_TEMPORARY   (__GFP_RECLAIM | __GFP_IO | __GFP_FS | \
+             __GFP_RECLAIMABLE)
+#define GFP_USER    (__GFP_RECLAIM | __GFP_IO | __GFP_FS | __GFP_HARDWALL)
+// user memory 를 위한 page 를 할당한다. 
+// process 가 assign 된 CPU 에 해당하는 cpuset 정책이 사용될 수 있도록 한다. 
+#define GFP_DMA     __GFP_DMA 
+// ZONE_DMA 영역에서 page 를 할당하낟. 
+#define GFP_DMA32   __GFP_DMA32
+// ZONE_DMA32 에서 page 를 할당한다. 
+#define GFP_HIGHUSER    (GFP_USER | __GFP_HIGHMEM)
+// ZONE_HIGHMEM 영역에서 user memory 를 위한 page 를 할당한다. 
+#define GFP_HIGHUSER_MOVABLE    (GFP_HIGHUSER | __GFP_MOVABLE) 
+// ZONE_HIGHMEM 영역의 MIGRATE_MOVABLE 에서 user memory 를 위한 page 를 할당한다. 
+#define GFP_TRANSHUGE_LIGHT ((GFP_HIGHUSER_MOVABLE | __GFP_COMP | \
+             __GFP_NOMEMALLOC | __GFP_NOWARN) & ~__GFP_RECLAIM)
+// THP 관련되어 page fault 과정에 설정되는 flag
+// 비상용도로 예약된 영역은 사옹하지 못하도록 하여 ZONE_HIGHMEM 의 
+// ZONE_MOVABLE 에서 compound huge page 를 할당하며, huge page 할당 실패하면 
+// 그냥 base page 할당하면 되기 때문에 할당이 실패해도 경고를 띄우지 않으고 
+// kswapd 또는 kcompactd 에 의한 memory compaction 을 수행하지 않도록 page 할당을 수행한다. 
+#define GFP_TRANSHUGE   (GFP_TRANSHUGE_LIGHT | __GFP_DIRECT_RECLAIM) 
+// khugepaged 에 의해 base page 가 THP 로 promote 될 때 설정되는 flag
+// THP 할당이 실패하게 되면 CPU stall 하고 kcompactd 에 의해 연속적 memory 공간 확보 후, 
+// THP 를 할당을 수행한다.
+// ...
+```
+특정상황에 사용할 수 있도록 위의 기본 gfp flag 들을 조합하여 위와같은 특정 gfp flag set 들을 만들어 놓아 사용하며 이외에도 다양한 GFP flag 들이 있다. 
+
+## 3.5.5 Reserving Pages
+buddy allocator 의 핵심 함수인 alloc_pages_nodemask 를 통해 page 를 할당 할 때 page 할당에 대한 경계값 정보인 watermark 는 WMARK_MIN, WMARK_LOW, WMARK_HIGH 가 있다. 
+```c
+/* The ALLOC_WMARK bits are used as an index to zone->watermark */
+#define ALLOC_WMARK_MIN     WMARK_MIN 
+// zone->watermark[0] 사용
+#define ALLOC_WMARK_LOW     WMARK_LOW
+// zone->watermark[1] 사용
+#define ALLOC_WMARK_HIGH    WMARK_HIGH
+// zone->watermark[2] 사용
+#define ALLOC_NO_WATERMARKS 0x04 /* don't check watermarks at all */
+
+/* Mask to get the watermark bits */
+#define ALLOC_WMARK_MASK    (ALLOC_NO_WATERMARKS-1)
+
+#define ALLOC_HARDER        0x10 /* try to alloc harder */ 
+// 할당 watermark 의 기준값에 대한 rule 
+// 이값 설정시, WMARK_MIN 값을 기존 min의 1/4 감소
+#define ALLOC_HIGH      0x20 /* __GFP_HIGH set */
+// 할당 watermark 의 기준값에 대한 rule 
+// 이값 설정시, WMARK_MIN 값을 기존 min의 1/2 감소
+#define ALLOC_CPUSET        0x40 /* check for correct cpuset */ 
+// memory 를 cpuset 설정된 CPU 에 달린 영역에서 가져와야됨
+// 즉 cgroup 의 cpu subsystem 에서 설정한 정책 사용
+#define ALLOC_CMA       0x80 /* allow allocations from CMA areas */
+// memory 를 CMA 영역에서 가져와야 한다. 
+```
+위와 같은 water mark flag 등을 통해 **struct zone->watermark** 라는 배열에서 현재 page 요청에 대한 가능여부 판단 또는 할당 후 처리 등을 수행 할 때, 어느 watermark 를 사용할 것인지 정할 수 있으며 default 값은 **WMARK_HIGH** 이다. 현재 free page 의 수가 **WMARK_LOW** 보다 낮아지게 되면 kswapd 가 깨어나 비동기적으로 clean unmapped cache 관련 page 를 회수하며 **WMARK_MIN** 보다 낮아지게 되면 page 를 할당하기 위해 동기적으로 page reclaim, swap 등을 수행한다. kswapd kernel thread 는 free page 의 상태가 **WMARK_HIGH** 에 도달하게 될 때 까지 계속 비동기적으로 수행되고 도달하게 되면 다시 sleep 된다. order 에 해당하는 page 요청이 이러한 경계 기준값을 벗어나는지 판단하기 위해 **zone_watermark_ok** 를 사용한다. 
+```c
+// 현재 zone 의 free page 가 mark 의 기준 경계값 벗어나는지 검사
+bool zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+              int classzone_idx, unsigned int alloc_flags)
+{
+    return __zone_watermark_ok(z, order, mark, classzone_idx, alloc_flags,
+                    zone_page_state(z, NR_FREE_PAGES));
+    // zone_page_state 함수를 통해 z 의 statistics 정보중 NR_FREE_PAGES 에 해당하는
+    // free page 의 수를 구함 
+}
+```
+**zone_watermark_ok 함수에서는 **zone_page_state** 함수를 통해 zone 별 통계정보를 관리하는 **zone->vm_stat** 의 첫번째 요소인 현재 zone 의 free page 의 정보를 알아오고 **__zone_watermark_ok** 함수를 통해 mark 라는 watermark 가 현재 free page 의 수에서 OOM 을 막기위해 비상용으로 예약된 **zone->lowmem_reserve** 을 제외한 값보다 큰지 검사한다. 즉 order 에 해당하는 memroy request 가 mark 를 넘는지 검사한다. 
+```c
+struct alloc_context {
+    struct zonelist *zonelist;
+    // page 할당 실패시 다음 free_area 를 찾을 fallback list 
+    nodemask_t *nodemask;
+    // gfp 값과 mempolicy 에 의해 설정된 nodemask 로 
+    // page 할당 가능한 node
+    struct zoneref *preferred_zoneref;
+    // fast path 를 위해 사용?  
+    int migratetype;
+    // page 를 받아올 migrate type
+    enum zone_type high_zoneidx;
+    // 할당 요청이 들어온 ZONE
+    bool spread_dirty_pages;
+    // gfp flag 에 __GFP_WRITE 설정 되었는지 여부
+    // write 용 file page cache 할당 요청인지
+}; 
+```
+**struct alloc_context** 는 **__alloc_pages_nodemask** 에서 page 를 할당 받기 위해 내부적으로 사용하는 자료구조이다.
+```c
+alloc_pages_nodemask 내용 넣기
+```
+**__alloc_pages_nodemask** 함수는 page 를 할당받는 핵심 함수로 gfp_mask, order 요청에 맞는 page 를 지정된 nodemask 내의 **free_list** 로부터, zonelist 의 fallback 의 순서에 따라 fallback 되어 할당한다. **prepare_alloc_pages** 함수를 통해 page 할당 함수 내부적으로 사용할 **struct alloc_context** 를 초기화 하고, fault injection 검사를 수행한다. 
+```c
+get_page_from_free_list 내용 넣기
+```
+
