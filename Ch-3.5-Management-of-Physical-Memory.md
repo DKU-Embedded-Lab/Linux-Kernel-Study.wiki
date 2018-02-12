@@ -133,6 +133,7 @@ enum {
     MIGRATE_RECLAIMABLE,
     // memory 내에서 이동이 불가능하지만, kswapd 등에 의해 page 회수가 가능한 page block
     MIGRATE_PCPTYPES,   /* the number of types on the pcp lists */
+    // per-CPU cache 가 가진 migrate type 까지를 나타내기 위한 기준점
     MIGRATE_HIGHATOMIC = MIGRATE_PCPTYPES,
     // MIGRATE_RESERVE 가 삭제되고 추가된 것으로 high-order atomic allocation 을 위한 
     // page 들을 예약해둠(최대 전체 zone 의 1%)
@@ -792,7 +793,7 @@ struct alloc_context {
 ```c
 alloc_pages_nodemask 내용 넣기
 ```
-**__alloc_pages_nodemask** 함수는 page 를 할당받는 핵심 함수로 gfp_mask, order 요청에 맞는 page 를 지정된 nodemask 내의 **free_list** 로부터, zonelist 의 fallback 의 순서에 따라 fallback 되어 할당한다. **prepare_alloc_pages** 함수를 통해 page 할당 함수 내부적으로 사용할 **struct alloc_context** 를 초기화 하고, fault injection 검사를 수행한다. 
+**__alloc_pages_nodemask** 함수는 page 를 할당받는 핵심 함수로 gfp_mask, order 요청에 맞는 page 를 지정된 nodemask 내의 **free_list** 로부터, zonelist 의 fallback 의 순서에 따라 fallback 되어 할당한다. **prepare_alloc_pages** 함수에서 page 할당 함수 내부적으로 사용할 **struct alloc_context** 를 초기화 및 **should_fail_alloc_page** 함수를 호출하여 fault injection 검사를 수행하고 **finalise_ac** 함수를 통해 현재 page 할당 요청을 담당할 prefered zone 을 결정한다. 그 후 **get_page_from_freelist** 함수를 통해 zone fallback list 들을 순회하며 먼저 일단 page 할당 요청을 시도한다. 
 ```c
 get_page_from_free_list 내용 넣기
 ```
