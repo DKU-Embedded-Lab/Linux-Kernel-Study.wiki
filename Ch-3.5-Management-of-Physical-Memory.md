@@ -1293,35 +1293,988 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
     return false;
 }
 ```
-**__zone_watermark_ok** 함수는 order 의 page 를 할당하였을 때, 
-
+**__zone_watermark_ok** 함수는 order 의 page 를 할당하였을 때, mark 값을 벗어나는지 검사한다.
+* ALLOC_HARDER 또는 ALLOC_HIGH flag가 설정되어 있을 경우, 비교할 watermark min 의 값을 각각 50% 와 25% 줄여주어 현재 할당이 될 수 있도록 기준값을 낮추어 준다. 
+* 현재 zone 의 OOM 막기 위한 reserve 값 + watermark min 의 값이 free page 보다 많은지 비교하여 zone 에 존재하는 전체 free page가 할당해 주면 안되는 상태인지 검사한다. 
+* 요청 order 부터 상위 order 로 이동하며 각 order 의 free_area 에 해당하는 모든 migrate type 들 중 order 만큼의 크기를 가진 free page 가 있는지 검사한다. 
 ```c
-zone_allows_reclaim
-```
-```c
-node_reclaim
-```
-```c
-zone_watermark_ok
-
-// 현재 zone 의 free page 가 mark 의 기준 경계값 벗어나는지 검사
-bool zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
-              int classzone_idx, unsigned int alloc_flags)
+// 현재 zone 에서 order 에 맞는 page 를 할당 할 수 있으므로 alloc_flags 와 migratetype 에 맞는 page  할당해줌 
+// buddy allcator 에서 직접적으로 받아오는 핵심 함수
+static inline
+struct page *rmqueue(struct zone *preferred_zone,
+            struct zone *zone, unsigned int order,
+            gfp_t gfp_flags, unsigned int alloc_flags,
+            int migratetype)
 {
-    return __zone_watermark_ok(z, order, mark, classzone_idx, alloc_flags,
-                    zone_page_state(z, NR_FREE_PAGES));
-    // zone_page_state 함수를 통해 z 의 statistics 정보중 NR_FREE_PAGES 에 해당하는
-    // free page 의 수를 구함 
+    unsigned long flags;
+    struct page *page;
+
+    if (likely(order == 0)) {
+        // order-0 에 대한 page 요청이라면 즉 1 개의 page 만 요청이 왔다면 
+        // per-CPU page cache 에서 page 할당. 
+        page = rmqueue_pcplist(preferred_zone, zone, order,
+                gfp_flags, migratetype);
+        goto out;
+    }
+
+    /*
+     * We most definitely don't want callers attempting to
+     * allocate greater than order-1 page units with __GFP_NOFAIL.
+     */
+    WARN_ON_ONCE((gfp_flags & __GFP_NOFAIL) && (order > 1));
+    // order 가 0이 아닌 즉 2 개 이상의 page 요청에 대한 경우 
+    // per-CPU cache 가 아닌 buddy allocator 에서 처리
+    spin_lock_irqsave(&zone->lock, flags);
+
+    do {
+        page = NULL;
+        if (alloc_flags & ALLOC_HARDER) {
+            page = __rmqueue_smallest(zone, order, MIGRATE_HIGHATOMIC);
+            // 반드시 할당되어야 하는 경우 MIGRATE_HIGHATOMIC 으로 예약된
+            // free_list 로부터 page 할당 수행
+            if (page)
+                trace_mm_page_alloc_zone_locked(page, order, migratetype);
+        }
+        if (!page)
+            page = __rmqueue(zone, order, migratetype);
+        // 
+        // ALLOC_HARDER 설정되어도 buddy 의 MIGRATE_HIGHATOMIC 으로 할당이 실패하거나        
+        // ALLOC_HARDER 가 설정되어 있지 않은 경우 ...
+        //
+        // fallback 이 가능한 __rmqueue 호출 
+
+    } while (page && check_new_pages(page, order));
+    // 원래 자신의 migratetype 에서 받은 거든 fallback 을 통해 받은 거든 
+    // bad page 인지 검사
+    spin_unlock(&zone->lock);
+    // buddy 에서 받아오기 끝. lock 풀기
+    if (!page)
+        goto failed;
+    __mod_zone_freepage_state(zone, -(1 << order),
+                  get_pcppage_migratetype(page));
+
+    __count_zid_vm_events(PGALLOC, page_zonenum(page), 1 << order);
+    zone_statistics(preferred_zone, zone);
+    local_irq_restore(flags);
+
+out:
+    VM_BUG_ON_PAGE(page && bad_range(zone, page), page);
+    return page;
+
+failed:
+    local_irq_restore(flags);
+    return NULL;
 }
 ```
-**zone_watermark_ok** 함수에서는 **zone_page_state** 함수를 통해 zone 별 통계정보를 관리하는 **zone->vm_stat** 의 첫번째 요소인 현재 zone 의 free page 의 정보를 알아오고 **__zone_watermark_ok** 함수를 통해 mark 라는 watermark 가 현재 free page 의 수에서 OOM 을 막기위해 비상용으로 예약된 **zone->lowmem_reserve** 을 제외한 값보다 큰지 검사한다. 즉 order 에 해당하는 memroy request 가 mark 를 넘는지 검사한다. 
-```
+**rmqueue** 함수는 page 를 할당할 zone 을 골랐으므로 zone 에서 alloc_flags 와 migrate type 에 맞는 page 를 할당해주는 일을 수행한다. 
+* order 가 0 인지 즉 page 1 개에 대한 요청인지 검사한다.  
+  * 맞다면 **rmqueue_pcplist** 함수를 통해 per-CPU cache 로부터 page 를 할당해 주며 per-CPU cache 가 비게 되면 buddy 로부터 다시 채워준다. 
+* buddy 에 접근하기 위해 현재의 interrupt context 를 저장 해 놓고,  zone 의 lock 을 잡는다. 
+* allocation flag 에 ALLOC_HARDER 가 설정되어 있다면
+  * 기존 migrate type 이 아닌 MIGRATE_HIGHATOMIC 의 migrate type 을 통해 미리 high atomic 용으로 예약된 free list 로부터 할당을 받는다. 
+    * MIGRATE_HIGHATOMIC
+      ```c
+      enum {
+          //...
+          MIGRATE_HIGHATOMIC = MIGRATE_PCPTYPES,
+          // MIGRATE_RESERVE 가 삭제되고 추가된 것으로 high-order atomic allocation 을 위한 
+          // page 들을 예약해둠(최대 전체 zone 의 1%) 
+          // 즉 반드시 바로 buddy 에서 할당받을 수 있어야 하는 예약된 page 들
+      };
+      ```
+* **__rmqueue** 함수를 통해ALLOC_HARDER 가 설정되어 있지 않거나, HIGH_ATOMIC 으로도 할당이 안된 경우, 원래 자신의 migrate type 에 맞는 page 요청 및 migratetype fallback page 요청을 수행한다. 
+* 함수가 할당성공하게 되면 **check_new_pages** 함수를 통해 bad page 인지 즉 할당해도 되는 page 인지 검사한다. 
+* buddy allocator 에 접근을 끝냈으므로 lock 반환 및 interrupt context 복원을 하고 page 할당된 사항을 zone 의 vm_stat 통계에 추가하는 일등을 수행한다. 
 ```c
-rmqueue
+// 현재 zone 의 per-CPU cache 로부터 migrate type 에 맞는 page 1 개를 받아옴
+static struct page *rmqueue_pcplist(struct zone *preferred_zone,
+            struct zone *zone, unsigned int order,
+            gfp_t gfp_flags, int migratetype)
+{
+    struct per_cpu_pages *pcp;
+    // per-CPU cache
+    struct list_head *list;
+    bool cold = ((gfp_flags & __GFP_COLD) != 0);
+    // cold page 요청이 들어온 경우 설정
+    // (이후에 별로 사용하지 않을 것으로 예상될 때) 
+    struct page *page;
+    unsigned long flags;
+
+    local_irq_save(flags);
+    pcp = &this_cpu_ptr(zone->pageset)->pcp;
+    // 현재 zone 의 per-CPU cache 가져옴
+    list = &pcp->lists[migratetype];
+    // 현재 migrate type 에 맞는 per-CPU page list 가져옴
+    page = __rmqueue_pcplist(zone,  migratetype, cold, pcp, list);
+    // per-CPU cache 에서 1 개의 page 를 받아옴
+    if (page) {
+        __count_zid_vm_events(PGALLOC, page_zonenum(page), 1 << order);
+        zone_statistics(preferred_zone, zone);
+    }
+    local_irq_restore(flags);
+    return page;
+}
 ```
+**rmqueue_pcplist** 함수는 per-CPU cache 에서 page 할당을 수행하고 migrate type 에 맞는 page 1 개를 반환한다. 
+* gfp flag 를 확인하여 cold page 를 할당받으려 요청된 것인지 확인한다. 
+  ```c
+  #define ___GFP_COLD     0x100u 
+  // 이후에 별로 다시 page 를 사용하지 않을 것 
+  // 같으므로 cold page 가 필요함 
+  // per-CPU cache 에 cold page 를 요청
+  ```
+* per-CPU cache 에서의 할당을 위해 interrupt 정보를 저장해 놓고, 현재 CPU 의 interrupt 를 disable 한다. 
+* **this_cpu_ptr** 함수를 통해 현재 CPU 의 **struct per_cpu_pageset** 를 가져와 **struct per_cpu_pages** 를 가져온다. 
+  ```c
+  //  
+  // +---------------------------------------------+
+  // | +--------+ +--------+ +--------+ +--------+ |
+  // | |  CPU 0 | |  CPU 1 | |  CPU 2 | |  CPU 3 | |
+  // | +--------+ +--------+ +--------+ +--------+ |
+  // | +-----------------------------------------+ |
+  // | |                   8 MB                  | |
+  // | +-----------------------------------------+ |
+  // +-------------------NODE 0--------------------+
+  //                       
+  //  
+  //  
+  // node - ZONE_DMA     - per_cpu_pages  
+  //                           |                                      hot          cold
+  //                           |      --- CPU0 - MIGRATE_UNMOVABLE   - p0-p0-p0-...
+  //                           |      |          MIGRATE_MOVABLE     - p0-p0-p0-...
+  //                           |      |          MIGRATE_RECLAIMABLE - p0-p0-p0-...
+  //                           |      |
+  //                           |      --- CPU1 - MIGRATE_UNMOVABLE   - p0-p0-p0-...
+  //                           |      |          MIGRATE_MOVABLE     - p0-p0-p0-...
+  //                           |      |          MIGRATE_RECLAIMABLE - p0-p0-p0-...
+  //                           |      |
+  //                           |      --- CPU2 - MIGRATE_UNMOVABLE   - p0-p0-p0-...
+  //                           |      |          MIGRATE_MOVABLE     - p0-p0-p0-...
+  //                           |      |          MIGRATE_RECLAIMABLE - p0-p0-p0-...
+  //                           |      |
+  //                           |      --- CPU3 - MIGRATE_UNMOVABLE   - p0-p0-p0-...
+  //                           |      |          MIGRATE_MOVABLE     - p0-p0-p0-...
+  //                           |      |          MIGRATE_RECLAIMABLE - p0-p0-p0-...
+  //                           |      |
+  //                           +      |
+  //                         buddy  order 0 
+  //                                order 1
+  //                                order 2
+  //                                ...
+  //      
+  //        ZONE_NORMAL  - per_cpu_pages  same as ZONE_NORMAL
+  //                           |
+  //                           +
+  //                         buddy
+  //  
+  //        ZONE_HIGHMEM - per_cpu_pages  same as ZONE_HIGHMEM
+  //                           | 
+  //                           + 
+  //                         buddy 
+  // per page cache 로 buddy 애래서 order-0 요청의 page 에 대해 처리 
+  struct per_cpu_pages {
+      int count;      /* number of pages in the list */
+      // list 의 page 수
+      int high;       /* high watermark, emptying needed */
+      // count 가 넘으면 안되는 값 즉 count < high 이어야 함
+      int batch;      /* chunk size for buddy add/remove */
+      // list 가 비게 될 때, buddy 로부터 한번에 받아올 page pool 내의 
+      // page 개수
+            
+      /* Lists of pages, one per migrate type stored on the pcp-lists */
+      struct list_head lists[MIGRATE_PCPTYPES];
+      // MIGRATE_UNMOVABLE 
+      // MIGRATE_MOVABLE 
+      // MIGRATE_RECLAIMABLE 
+      // 3 가지 type 의 order 0 개수의 page list 존재     
+      // list 에서 뒤에 있을수록(last entry) cold page 이고, 
+      // 앞에 있을 수록(first entry) hot page 임
+  };      
+  ```
+* per-CPU page list 로부터 현재의 migrate type 에 맞는 1 page list 를 가져온다. 
+* **__rmqueue_pcplist** 함수를 통해 해당 per-CPU list 로부터 migrate type 의 cold 여부의 page 를 하나 가져온다. 
+* per-CPU list 에 대한 접근을 끝내고 interrupt 복원하며 lock 을 놓는다. 
 ```c
-prep_new_page
+// 현재 zone 의 per-CPU cache 로부터 migrate type 에 맞는 page 1 개를 받아오며 
+// 필요시(per-CPU cache 가 비어있게 되면) page 를 buddy 에서 받아 per-CPU cache 채움
+static struct page *__rmqueue_pcplist(struct zone *zone, int migratetype,
+            bool cold, struct per_cpu_pages *pcp,
+            struct list_head *list)
+{
+    struct page *page;
+
+    do {
+        if (list_empty(list)) {
+            // 해당 migrate type 의 per-CPU cache 에 할당 가능한 page 가 없다면 
+            // 즉 per-CPU cahce 가 비어있다면 buddy 에서 가져와 해당 type 에 채워줌
+            pcp->count += rmqueue_bulk(zone, 0,
+                    pcp->batch, list,
+                    migratetype, cold);
+            // migrate typ order-0 의 page 1 개 batch 개를 buddy 로부터 받아 list 에 추가
+            // buddy 에서 받아온 page 수만큼 pcp->count 수 증가
+            if (unlikely(list_empty(list)))
+                return NULL;
+        }
+        // 이제 per-CPU cache 로부터 cold 여부에 따라 page 1 개 가져옴
+        if (cold)
+            page = list_last_entry(list, struct page, lru);
+        // cold 일 경우 list 의 뒤에서 받아옴
+        else
+            page = list_first_entry(list, struct page, lru);
+        // hot 일 경우 list 의 앞에서 받아옴
+
+        list_del(&page->lru);
+        pcp->count--;
+    } while (check_new_pcp(page));
+    // per-CPU cache 로부터 받은 page 의 사용가능 여부 검사 
+    // 즉 H/W corrupted 등의 여부 검사
+
+    return page;
+}
 ```
+**__rmqueue_pcplist** 함수는 per-CPU cache 에서 page 를 받고 per-CPU 가 비게 되면 batch 만큼 buddy 로부터 page 를 받아 per-CPU에 채우는 일을 수행한다. 
+* 현재 per-CPU list 가 비어있는지 검사한다. 
+  * 비어있다면 **rmqueue_bulk** 함수를 통해 buddy 로부터 migrate type 의 cold 여부 page 를 order 0 의 page 를 batch 만큼 받아 per-CPU 에 채운다. 
+* 현재 할당이 cold page 할당인지 검사하여 cold page 라면 per-CPU list 의 뒤에서 page 를 받아오고 cold page 요청이 아니라면 per-CPU list 의 앞에서 page 를 가져온다. 
+* 해당 page 를 per-CPU list 에서 떼어내고 pcp 에 page 수를 하나 감소시킨다. 
+* **check_new_pcp** 함수를 통해 현재 page 에 대한 bad page 검사를 한다. 
 ```c
-__alloc_pages_slowpath
+// 한번에 많은 양만큼 buddy 에서 free page 받아옴
+// buddy 에서 migratetype 의 free_list 에서 order 크기의 
+// cold 여부의 연속 page 를 count 만큼(2^order * count) list 에 넣어줌
+static int rmqueue_bulk(struct zone *zone, unsigned int order,
+            unsigned long count, struct list_head *list,
+            int migratetype, bool cold)
+{
+    int i, alloced = 0;
+
+    spin_lock(&zone->lock);
+    for (i = 0; i < count; ++i) {
+        // 2^order 크기의 연속된 page 를 count 번만큼 buddy 에서 받아옴
+        struct page *page = __rmqueue(zone, order, migratetype);
+        if (unlikely(page == NULL))
+            break;
+        // page 받아오는 것이 실패하면 더이상 그만큼 연속 memory 가 없는 것이므로 out
+        if (unlikely(check_pcp_refill(page)))
+            continue;
+        // bad page 검사         
+
+        /*
+         * Split buddy pages returned by expand() are received here
+         * in physical page order. The page is added to the callers and
+         * list and the list head then moves forward. From the callers
+         * perspective, the linked list is ordered by page number in
+         * some conditions. This is useful for IO devices that can
+         * merge IO requests if the physical pages are ordered
+         * properly.
+         */
+        if (likely(!cold))
+            list_add(&page->lru, list);
+        // cold 요청이 아닐 경우, per-CPU page list 의 선두에 마지막에 추가해 준다. 
+        else
+            list_add_tail(&page->lru, list);
+        // cold 요청일 경우, per-CPU page list 의 마지막에 page 를 추가한다. 
+        list = &page->lru;
+        // 다음 추가를 위해 list 주소 현재 추가한 page 의 page->lru 로 update
+        alloced++;
+        if (is_migrate_cma(get_pcppage_migratetype(page)))
+            __mod_zone_page_state(zone, NR_FREE_CMA_PAGES,
+                          -(1 << order));
+    }
+
+    /*
+     * i pages were removed from the buddy list even if some leak due
+     * to check_pcp_refill failing so adjust NR_FREE_PAGES based
+     * on i. Do not confuse with 'alloced' which is the number of
+     * pages added to the pcp list.
+     */
+    __mod_zone_page_state(zone, NR_FREE_PAGES, -(i << order));
+    // zone 의 stete 나타내는 vm_stat 에 할당한 정보 수정
+    spin_unlock(&zone->lock);
+    return alloced;
+}
+```
+**rmqueue_bulk** 함수는 buddy 의 order 내의 migrate type 에 해당하는 free_list 로부터 page 를 count 개 받아 list 에 채우는 역할을 수행한다. 
+* buddy 에대한 접근이므로 zone 의 lock 을 잡고
+* count 만큼 반복한다. 
+  * **__rmqueue** 함수를 통해 buddy 로부터 page 를 받는다. 
+  * cold page 라면 list 의 뒤에 채우고, cold page 가 아니라면 list 의 앞에 채운다. 
+```c
+// buddy 로부터 migratetype 의 2^order 크기 연속된 page 받아옴 
+static inline
+struct page *__rmqueue_smallest(struct zone *zone, unsigned int order,
+                        int migratetype)
+{
+    unsigned int current_order;
+    struct free_area *area;
+    struct page *page;
+
+    /* Find a page of the appropriate size in the preferred list */
+    for (current_order = order; current_order < MAX_ORDER; ++current_order) {
+        // 현재 요청 order 부터 하여 연속된 page 를 찾음 
+        area = &(zone->free_area[current_order]);
+        page = list_first_entry_or_null(&area->free_list[migratetype],
+                            struct page, lru);
+        if (!page)
+            continue;
+        // 현재 order 의 free page 가 없다면 상위 order 로 이동
+        list_del(&page->lru);
+        // 현재 order 의 free_list 에서 page 제거 
+        //
+        //  free_area[1] <--> p1 <--> pk <--> pn <--> ...
+        //                    |       |       |   
+        //                    p2      pk+1    pn+1 
+        //
+        //  free_area[1] <--> pk <--> pn <--> ...
+        //                    |       |   
+        //                    pk+1    pn+1 
+        //
+        //                    p2 -- p1
+        // 
+        rmv_page_order(page);
+        // 할당해줄 page 의 order, _mapcount 를 초기화 
+        area->nr_free--;
+        // 연속적 page 수 감소
+        expand(zone, page, order, current_order, area, migratetype);
+        // 현재 할당해 줄 current_order 가  요청받은 order 보다 
+        // 큰 상태일 수 있음  
+        // 2^current_order 크기으 page 에서 2^order 빼고 나머지를 각각의 
+        // order 내의 migratetype 에 맞는 free_list 에 추가 
+        //
+        set_pcppage_migratetype(page, migratetype);
+        // 할당해줄 page 의 migratetype 정보를 초기화
+        return page;
+    }
+
+    return NULL;
+}
+```
+**__rmqueue_smallest** 함수는 zone 에서 migrate type 의 order 요청에 대해 상위 order 를 순회하며 할당가능 page 를 주고 나머지를 잘라 다시 요청 migrate type 의 free list 에 넣어주는 일을 수행한다. 
+* 요청 order 부터 **MAX_ORDER** 까지 순회하며 현재 order 에 요청 page 만큼의 연속된 page 없을 시 상위 ordr 로 이동한다. 
+  * 해당 order 의 **struct free_area**  를 받아 migrate type 에 해당하는 free_list 가 비었는지 확인한다. 
+  ```c
+  struct free_area {
+      struct list_head    free_list[MIGRATE_TYPES];
+      // free page 를 page block type 별로 묶기 위해 
+      // migrate type 별로 free page block 을 연결한 것 
+      // migrate type 단위 page block 관리를 통해 MOVABLE, NON_MOVABLE 을
+      // 분리하여 user domain 의 page 와 kernel domain 의 page 를 따로 관리하기 위함
+      // 하지만 각 domain 의 page block 부족시 다른 domain 으로 fall back 가능
+      // fall back order : MIGRATE_UNMOVABLE -> MIGRATE_RECLAIMABLE -> MIGRATE_MOVABLE -> MIGRATE_RESERVE
+      //                          MIGRATE_MOVABLE -> MIGRATE_RECLAIMABLE -> MIGRATE_UNMOVABLE -> MIGRATE_RESERVE       
+      // 
+      // free_list 에 연결된 page 중 앞에 있을수록 hot page 이며 뒤에 있을 수록 cold 한 page
+      unsigned long       nr_free;
+      // 현재 order 의 모든 page type 들의 free page 의 수 
+      // 즉 해당 order 의 연속적인 page 의 수
+  };             
+  ```
+  * page 를 할당해 줄 수 있을 경우, buddy 내의 해당 free list 에서 그 연속된 page 를 뺀다. 
+  * **rmv_page_order** 함수를 통해 page 의 order 정보, _mapcount 정보를 초기화 하여 해당 page 가 buddy 의 free list 에서 나와 할당되었음을 설정한다. 
+  * **expand** 함수를 통해 원래 요청 order 보다 상위의 order 에서 할당이 된 경우, 원래 요청된 oder 를 제외하고 나머지 free page 를 즉 buddy page 들을 각각의 order 에 맞는 free list 에 추가한다. 
+  * **set_pcppage_migratetype** 함수를 통해 할당해줄 연속적 page 의 맨 첫번째 page 에 page 가 속한 migrate type 정보를 추가한다. 
+```c
+// page 가 buddy 로부터 할당되기 전 struct page 내에 
+// 가지고 있던 order 정보 삭제 및 buddy free 빠져나갓다는 flag 값 설저
+static inline void rmv_page_order(struct page *page)
+{
+    __ClearPageBuddy(page);
+    // struct page 의 _mapcount 의 buddy free page 를 나타내는 
+    // PAGE_BUDDY_MAPCOUNT_VALUE 를 버리고 -1 으로 설정
+    set_page_private(page, 0);
+    // struct page 의 private 를 0 으로 초기화 
+}
+```
+**rmv_page_order** 함수를 통해 할당해줄 page 가 buddy 의 free list 에서 빠지기 위한 초기화 작업을 수행한다. 
+* page struct 내에는 아래와 같이 buddy 의 free list 로부터의 할당 여부를 나타내기 위한 _mapcount 와 private 등의 필드가 있다. 
+  ```c
+    struct page {
+     //...
+    union {
+        unsigned counters;
+        struct {
+            union {
+                atomic_t _mapcount;
+                // 해당 page 을 가리키고 있는 pte 의 수를 의미
+                // page 를 가리키는 pte 가 없을 시, -1 값을 가짐 
+                // 즉 초기에는 -1 값이며 reverse mapping 에 추가 
+                // 될 때마다 1씩 증가
+                // e.g. 두개의 process 에서 해당 page를 사용 중일 시,
+                //      이 값은 1임
+                // page를 사용중인 process 의 수를 알 수 있음  
+                //
+                // buddy allocator 에서 ....
+                //  - buddy allocator 의 free list 에 추가되게 될 때,
+                //    __SetPageBuddy 함수를 통해 -128 값인 
+                //    PAGE_BUDDY_MAPCOUNT_VALUE 로 설정
+                //  
+                //  - buddy allocator 로부터 할당되어 빠져나갈 때,
+                //    __ClearPageBuddy 함수를 통해 -1 로 설정됨                
+                //
+                unsigned int active;        /* SLAB */
+                struct {            /* SLUB */
+                    unsigned inuse:16;
+                    unsigned objects:15;
+                    unsigned frozen:1;
+                };
+                int units;          /* SLOB */
+            };
+            atomic_t _refcount;
+            // page reference count
+            // 할당될 때, 1 로 초기화 됨.
+        };
+    };
+    //...
+    union {
+        unsigned long private;      
+        //  - page 가 free list 에 있을 때는 
+        //    buddy 에서의 order slot 번호를 가짐 
+        //    (해당 order 의 연속된 pageg 의 첫번째 page 가 가짐)
+        //
+        //  - page 가 할당되게 되면 0 으로 초기화되어 시작 
+        //    swap-entry 를 가지기도 함
+        struct kmem_cache *slab_cache;  /* SL[AU]B: Pointer to slab */
+     }
+     //...
+  }
+  ```
+ * **__ClearPageBuddy** 를 매크로로 수행하여 buddy free list 에 있을 때 page 의 _mapcount 필드에 기록되어 있던 **PAGE_BUDDY_MAPCOUNT_VALUE** 대신 -1 로 초기화 한다. 
+ * **set_page_private** 함수를 수행하여 buddy free list 에 있을 때 해당 page 로부터 연속적인 free page 정보 즉 order 를 나타내고 있던 private 필드를 0 으로 초기화한다. 
+```c
+// buddy allocator 에서 현재 요청 order 보다 상위 order 의 free_area 에서  
+// page 를 할당 해 주어야 할 경우, 할당하고 남은 page 들을 하위 free_area 
+// 에 넣어주기 위한 함수.
+static inline void expand(struct zone *zone, struct page *page,
+    int low, int high, struct free_area *area,
+    int migratetype)
+{   
+    unsigned long size = 1 << high;
+    // page 를 할당 해줄 order (요청 order 가 아님) 의 page 개수 
+    // struct free_area 또한 지금은 high order 에 대한 free_area 임 
+    //
+    //                      e.g. page order 3 인 요청에 대해 order 5 인 
+    //                           free_list 에서 할당해준 경우
+    //
+    //                             1st
+    //                      high : 5, low : 3, size : 32
+    //
+    while (high > low) {//             2nd     3rd
+        area--;         //      area    4       3                 
+        high--;         //      high    4       3
+        size >>= 1;     //      size   16       8  
+    
+        VM_BUG_ON_PAGE(bad_range(zone, &page[size]), &page[size]);
+    
+        /*
+         * Mark as guard pages (or page), that will allow to
+         * merge back to allocator when buddy will be freed.
+         * Corresponding page table entries will not be touched,
+         * pages will stay not present in virtual address space
+         */
+        if (set_page_guard(zone, &page[size], high, migratetype))
+            continue;
+                    
+        list_add(&page[size].lru, &area->free_list[migratetype]);
+        // page 위치부터 size 만큼 떨어진 page 를 free_area 에 추가
+        area->nr_free++;
+        // 추가된 area 의 연속된 page 수 증가 
+        set_page_order(&page[size], high);
+        // buddy free list 에 추가된 것이므로 order 정보 추가
+        //
+        //  x : free_area 에 들어감
+        //  * : page 할당될 것
+        //
+        //  1st 
+        //  |                               |
+        //  |               |               |
+        //  |       |       |       |       |
+        //  |   |   |   |   |   |   |   |   | 
+        //  ********************************
+        //  page
+        //
+        //  2nd
+        //  |                               |
+        //  |               |               |
+        //  |       |       |       |       |
+        //  |   |   |   |   |   |   |   |   | 
+        //  ****************xxxxxxxxxxxxxxxx
+        //  page             free_area[4]->free_list[migratetype] 에 추가
+        //
+        //  3rd
+        //  |                               |
+        //  |               |               |
+        //  |       |       |       |       |
+        //  |   |   |   |   |   |   |   |   | 
+        //  ********xxxxxxxx
+        //  page     free_area[3]->free_list[migratetype] 에 추가
+    }
+}
+```
+**expand** 함수를 통해 buddy 에서 받은 연속적인 page 가 원래 low 크기 order 요청이 었으나 high 크기의 order 에서 할당 된 경우, low 크기의 연속적 page 를 제외한 나머지 free page 를migrate type 의 free list 에 도로 넣어주는 일을 수행한다. 
+* 현재 buddy 로부터 받은 연속적 page 의 크기인 size 를 high order 만큼으로 초기화 하여 놓는다. 
+* high order 부터 원래 요청 크기인 low order 까지 순회하며 각 order 크기의 page 를 free list 에 넣는다. 
+  * high, area, size 를 감소시키며 buddy 로부터 받은 연속된 page 의 바로 하위 order 부터 시작하여 free page 에 넣을 수 있는 연속된 free page 를 찾는다. 
+  * page 로부터 size 만큼 떨어진 위치로부터 그 order 에 해당하는 area 의 free list 에 추가하고 nr_free 를 증가시키며 다시 buddy 에 들어가게 되었으므로 **set_page_order** 함수를 통해 **struct page**  private 필드에 order 정보를 다시 저장한다. 
+```c
+// buddy 로부터 page 가 할당되게 되면 현재 page 가 어느 migratetype 에 속해 
+// 있는지 정보를 초기화 해줌
+static inline void set_pcppage_migratetype(struct page *page, int migratetype)
+{
+    page->index = migratetype;
+}
+
+```
+**set_pcppage_migratetype** 함수를 통해 할당해준 page 의 migrate type 정보를 저장한다. 
+ * page struct 내에는 아래와 같이 buddy 의 free list 로부터의 할당된 page 의 migrate type 을 나타내기 위한 index 필드가 있다.
+  ```c
+    struct page {
+    //...
+    /* Second double word */
+    union {
+        pgoff_t index;      /* Our offset within mapping. */
+        // mmap 에서의 즉 struct page 배열에서의 page frame offset 
+        //
+        // buddy allocator 로부터 page 가 할당되면 
+        // 현재 page 가 속한 migrate type 번호가 들어감
+        void *freelist;     /* sl[aou]b first free object */
+        /* page_deferred_list().prev    -- second tail page */
+    };
+    //...
+  }
+  ```
+ * **struct page** 의 index 에 migrate type 정보를 초기화한다. 
+```c
+// 해당 zone 의 free_are 에 migratetype 의 free_list 로부터 2^order 만큼의 
+// page 를 할당해 반환시도 후, page 할당 불가능 할 시, migrate type 
+// fallback 되어 시도
+static struct page *__rmqueue(struct zone *zone, unsigned int order,
+                int migratetype)
+{
+    struct page *page;
+
+    page = __rmqueue_smallest(zone, order, migratetype);
+    // 현재 migratetype 으로 page 할당 시도
+    if (unlikely(!page)) {
+        // 원래 migratetype 에 free page 가 없으니 다른 migratetype 으로 
+        // fallback 하여 page 할당 수행
+        if (migratetype == MIGRATE_MOVABLE)
+            page = __rmqueue_cma_fallback(zone, order);
+        // migratetype 이 MIGRATE_MOVABLE 인 경우, CMA 가 설정되어 있다면 
+        // MIGRATE_RECLAIMABLE, MIGRATE_RECLAIMABLE 로 이동 전에
+        // 먼저 CMA 영역에서 할당 시도
+
+        if (!page)
+            page = __rmqueue_fallback(zone, order, migratetype);
+        // fallback 하여 다른 type 의 page block 에서 page 받으며 
+        // 필요시 order 만큼 할당하고 남은 free page 들도 migratetype 으로
+        // 바꾸어 버림
+    }
+
+    trace_mm_page_alloc_zone_locked(page, order, migratetype);
+    return page;
+}
+```
+**__rmqueue** 함수를 통해 buddy 로부터 원래의 요청인 migrate type 에 해당하는 page 를 요청하며 해당 migrate type 에서 free page 를 받지 못할 시, 다른 migrate type 으로부터 page 를 요청한다. 
+* kernel 에는 user 가 요청한 page 와 kernel 이 요청한 page 를 구분하여 관리하기 위해 각각의 page block 을두어 분리하려 한다. 이를 위해 page 마다 migrate type 을 가지고 있으며 아래와 같은 flag 를 통해 구분될 수 있다. 
+  ```c
+  enum { 
+      MIGRATE_UNMOVABLE,  
+      // memory 내에서 위치가 변경될 수 없고, 회수도 불가능한 page block
+      // kernel domain page 들 중 core 부분의 page 에 속함. 
+      MIGRATE_MOVABLE,
+      // memory 내에서 위치 변경 가능 및 회수 가능한 page
+      // user application 에 의해 할당된 page table 을 통해 mapping 되는 page block
+      // page table 내의 mapping 정보 변경을 통해 위치가 변경 될 수 있음
+      MIGRATE_RECLAIMABLE,
+      // memory 내에서 이동이 불가능하지만, kswapd 등에 의해 page 회수가 가능한 page block
+      MIGRATE_PCPTYPES,   /* the number of types on the pcp lists */
+      // per-CPU cache 에 존재하는 migrate type 까지를 나타내기 위한 flag
+      MIGRATE_HIGHATOMIC = MIGRATE_PCPTYPES,
+      // MIGRATE_RESERVE 가 삭제되고 추가된 것으로 high-order atomic allocation 을 위한 
+      // page 들을 예약해둠(최대 전체 zone 의 1%) 
+      // 즉 반드시 바로 buddy 에서 할당받을 수 있어야 하는 예약된 page 들
+  #ifdef CONFIG_CMA
+      MIGRATE_CMA,
+      // 연속적 물리 memory 를 할당하는 CMA allocator 에 의해 관리되는 page block
+  #endif
+  #ifdef CONFIG_MEMORY_ISOLATION
+      MIGRATE_ISOLATE,    /* can't allocate from here */
+      // memory 회수 등의 작업이 진행되는 동안  기존 page list 에서 일단 
+      // 분리시켜 놓기 위한 virtual page type
+  #endif      
+    MIGRATE_TYPES
+  };  
+  ```
+* __rmqueue_smallest 함수를 통해 기존의 migrate type 으로 buddy 에 할당을 시도한다. 
+* 기존 migrate type 에서 page 를 받지 못할 경우, 어쩔수 없이 다른 migrate type 으로부터 할당을 시도한다. (e.g. kernel page 가 user page block 에 free page 가 남았는지 요청)
+* 그 전에 먼저 user page block 인 경우 즉 MIGRATE_MOVABLE  인 경우, CMA 가 설정되어 있다면 kernel page block 과 섞이는 것을 막기 위해  **__rmqueue_cma_fallback** 함수를 통해 CMA 영역에서 page 할당을 시도한다. 
+* user page 요청이(MIGRATE_MOVABLE) 이 CMA 영역에서도 free page 를 못찾거나 kernel page (MIGRATE_UNMOVABLE) 이 자신의 migrate type 에 해당하는 free page 를 찾지 못하였을 경우, 어쩔수 없이 fallback 하여 **__rmqueue_fallback** 함수를 통해 page 할당 요청을 한다. 
+```c
+// 기본 page allocation 함수인 __rmqueue_smallest 와 달리, high order 부터 
+// 검사하며 다른 migratetype 까지 모무 검사
+static inline struct page *
+__rmqueue_fallback(struct zone *zone, unsigned int order, int start_migratetype)
+{
+    struct free_area *area;
+    unsigned int current_order;
+    struct page *page;
+    int fallback_mt;
+    bool can_steal;
+
+    /* Find the largest possible block of pages in the other list */
+    for (current_order = MAX_ORDER-1;
+                current_order >= order && current_order <= MAX_ORDER-1;
+                --current_order) {
+        // fallback 전 page 할당시도 때와 달리 상위 order 부터 
+        // free page 검색 수행 
+        // 다른 migratetype 의 free list 에서 할당을 수행할 것이기 때문에 
+        // 비교적  할당될 확률이 적은 high order 부터 free block 을 찾아 
+        // page 할당 시도.
+        // (but.. THP 상황에서는 대부분 그냥 2^9 개의 page 할당 시도 즉 
+        //  high order 부터 allocate 되기 때문에 결국 섞이게됨.)
+        area = &(zone->free_area[current_order]);
+        // current_order 에 해당하는 free_are 가져옴
+        fallback_mt = find_suitable_fallback(area, current_order,
+                start_migratetype, false, &can_steal);
+        // free page 를 찾아볼 migrate type 검사 및 fallback allcation 후 
+        // 처리 방법 결정(page block steal 여부)
+        if (fallback_mt == -1)
+            continue;
+        // current_order 에 해당하는 free page 가 없다면 다음 order 검사
+        //
+        page = list_first_entry(&area->free_list[fallback_mt],
+                        struct page, lru);
+        // 해당 fallback migratetype 에서 free page 가져옴
+        if (can_steal &&
+            get_pageblock_migratetype(page) != MIGRATE_HIGHATOMIC)
+            steal_suitable_fallback(zone, page, start_migratetype);
+        // page block steal 해야 될 경우 start_migratetype 으로 steal 
+        // steal 이란...
+        // page 가 속한 page block 의 free page 들을 즉 fallback page block 
+        // 의 free page 들을 start_migratetype 의 free_list 로 옮김
+        //
+        /* Remove the page from the freelists */
+        area->nr_free--;
+        // fall back page 의 free_are 에 free 수 감소
+        list_del(&page->lru);
+        rmv_page_order(page);
+        // fallback page block 에서 받은 page 에서 order 지워주고
+        expand(zone, page, order, current_order, area,
+                    start_migratetype);
+        // current_order 에서 order 빼고 남은 것들을 start_migratetype 
+        // 의 free list 에 채워줌 
+        /*
+         * The pcppage_migratetype may differ from pageblock's
+         * migratetype depending on the decisions in
+         * find_suitable_fallback(). This is OK as long as it does not
+         * differ for MIGRATE_CMA pageblocks. Those can be used as
+         * fallback only via special __rmqueue_cma_fallback() function
+         */
+        set_pcppage_migratetype(page, start_migratetype);
+        // page 의 migratetype 초기화
+        trace_mm_page_alloc_extfrag(page, order, current_order,
+            start_migratetype, fallback_mt);
+
+        return page;
+    }
+
+    return NULL;
+}
+```
+**__rmqueue_fallback** 함수를 통해 미리 정해진  각 migrate type 별 fallback list 에 따라 다른 migrate type 의 free list 에서 page 할당을 시도한다. 
+* **__rmqueue_smallest** 함수와는 달리 **__rmqueue_fallback** 함수에서는 다른 migrate type 의 page block 에서 page 를 요청하므로 최대한 free page 가 많이 남아있는 page 를 찾아 아얘 그 page block 을 현재 page 를 요청한 migrate type 용도로 steal 해버리려 한다. 이를 위해 요청 order 부터가 아닌 **MAX_ORDER** 부터 거꾸로 순회하며 free page 가 있는지 확인한다. 
+  * **struct free_area** 를 가져오고, **find_suitable_fallback** 함수를 통해 현재 page 요청한 migrate type 의 fallback list 를 읽어와  현재 거꾸로 순회중인 order 크기의 free list 를 가지고 있는 할당요청할 다른 migrate type 의 index 를 받아온다. 
+  * fallback migrate type 의 free list 에서 page 를 받아오기 위해 그 free list 에서 빼내온다. 
+  * page block steal 이 가능한 경우 **steal_suitable_fallback** 함수를 통해 전체 page block 을 뺏어온다. 
+  * page 를 free lsit 에서 삭제 및 free count 감소 등을 수행하며 원래 요청 order 를 제외하고 남은 free page 들을 **expand** 함수를 통해 fallback page  block 의 migrate type 이 아니라, page 를 요청한 migrate type 의 free list 에 넣어준다. 
+  * **set_pcppage_migratetype** 함수를 통해 할당한 page 의 migrate type 을 page 요청한 migrate type 으로 설정해 준다. 
+```c
+// 원래 기존 page migratetype 에서 다른 migratetype 으로 fallback 요청이
+// 수행되어야 할 때, 어느 migratetype 에 요청할지 선택 및 그 migratetype 에서
+// page 받고 나머지 page 도 현재 요청용도로 뺏어버릴지 결정
+int find_suitable_fallback(struct free_area *area, unsigned int order,
+            int migratetype, bool only_stealable, bool *can_steal)
+{
+    int i;
+    int fallback_mt;
+
+    if (area->nr_free == 0)
+        return -1;
+    // order 에 free page 자체가 없다면 바로 다음 order 로 넘어가 
+    // migrate 선택 할 수 있도록 종료 
+    *can_steal = false;
+    // 현재 order 에 free page 가 남아 있을 경우     
+    for (i = 0;; i++) {
+        fallback_mt = fallbacks[migratetype][i];
+        // migratetype 의 fallback 순서대로 falback list 의 
+        // 다음 migratetype 가져옴
+        if (fallback_mt == MIGRATE_TYPES)
+            break;
+        // fallback list 모두 검사하였다면 빠져나감 
+        if (list_empty(&area->free_list[fallback_mt]))
+            continue;
+        // fallback migratetype 에 free page 없다면 다음 fallback 구하기 계속
+        if (can_steal_fallback(order, migratetype))
+            *can_steal = true;
+        // fallback migratetype 에 free page 가 남아있는 경우 
+        // fallback 시, streal 가능 여부 설정.
+        //  user page 를 kernel page block 에서 할당 요청시... 
+        //  order 4 이상 일 때 steal
+        //  kernel page 를 user page block 에서 할당 요청 시...
+        //  page block 내에 최대 free block 다 뺏어옴
+        if (!only_stealable)
+            return fallback_mt;
+
+        if (*can_steal)
+            return fallback_mt;
+    }
+
+    return -1;
+}
+```
+**find_suitable_fallback** 함수를 통해 page 를 요청한 migrate type 의 fallback list 를 참고하여 order 크기의 free page 를 가진 migrate type 을 반환한다. 
+* order 에 free page 가 있나 먼저 확인해 본다. (아직 어떤 migrate type 이 될지는 미선택) 
+* **fallbacks** 라는 migrate type 의 fallback list 를 순회하며 free page 를 가진 migrate type 을 찾는다. 
+  * **fallbacks** 라는 배열로 각 migrate type 에 맞는 fallback list 를 가지고 있다. 
+  ```c
+  // 각 MIGRATETYPE 별 해당 free list 에서 page 를 얻을 수 없을 시, 
+  // 다른 MIGRATETYPE 에서 받아오게 되는 순서(fallback list)
+  static int fallbacks[MIGRATE_TYPES][4] = {
+      [MIGRATE_UNMOVABLE]   = { MIGRATE_RECLAIMABLE, MIGRATE_MOVABLE,   MIGRATE_TYPES },
+      [MIGRATE_RECLAIMABLE] = { MIGRATE_UNMOVABLE,   MIGRATE_MOVABLE,   MIGRATE_TYPES },
+      [MIGRATE_MOVABLE]     = { MIGRATE_RECLAIMABLE, MIGRATE_UNMOVABLE, MIGRATE_TYPES },
+      // ...
+  };
+  ```
+* **can_steal_fallback** 함수를 통해 현재 page 요청이 해당 fallback  migrate type 의 남은 free page 들을 다 뺏어 올 수 있는 조건인지 검사한다. 
+```c
+// 원래 기존 page migratetype 에서 다른 migratetype 으로 fallback 요청이
+// 수행되어야 할 때, 어느 migratetype 에 요청할지 선택 및 그 migratetype 에서
+// page 받고 나머지 page 도 현재 요청용도로 뺏어버릴지 결정
+static bool can_steal_fallback(unsigned int order, int start_mt)
+{
+    /*
+     * Leaving this order check is intended, although there is
+     * relaxed order check in next check. The reason is that
+     * we can actually steal whole pageblock if this condition met,
+     * but, below check doesn't guarantee it and that is just heuristic
+     * so could be changed anytime.
+     */
+    if (order >= pageblock_order)
+        return true;
+    // page 할당 하려는 page order 가 512 개의 page 요청이거나 
+    // 1024 개의 page 요청인 경우 둘다 그냥 page block 이 
+    // 통채로 필요하므로 strealing 은 당연한 것임. streal 가능함을 반환
+    if (order >= pageblock_order / 2 ||
+        start_mt == MIGRATE_RECLAIMABLE ||
+        start_mt == MIGRATE_UNMOVABLE ||
+        page_group_by_mobility_disabled)
+        return true;
+    // page 요청이 page block 전체 크기인 512 개의 page 중 ...
+    //
+    //  - MIGRATE_MOVABLE type 의 page 가 다른 fallback migratetype 
+    //    으로 page 요청하는 경우에는 할당시도하려는 order 가 4 이삳
+    //    일 경우 steal 허용
+    //    -> user page 가 kernel page block 에서 page 를 받아야 한다면
+    //       order 4 이상 요청일 때만 kernel page block 내에서 user page 
+    //       용도로 할당하고 남은 page 도 user page 용도로 예약해 놓음
+    //
+    //  - MIGRATE_UNMOVABLE 또는 MIGRATE_RECLAIMABLE 의 page 가 다른 
+    //    fallback migratetype 으로 page 요청하는 경우에는 그냥 steal 허용  
+    //    -> kernel page 가 user page block 에서 page 를 받아야 한다면 
+    //       할당하고 남은것 다 kernel 용도로 예약 해 놓음
+
+    return false;
+}
+```
+**can_steal_fallback** 함수를 통해 fallback migrate page block 내의 나머지 page 들을 모두 뺏어갈 수 있는지 검사한다. 
+* 할당 요청이 page block 의 크기보다 큰 경우 
+  * page block 의 크기는 512 개의 page 이므로 order 9 or 10 의 경우에 해당된다. 
+* user page block 으로의 kernel page 요청인 경우(MIGRATE_UNMOVABLE page 가 MIGRATE_MOVABLE page 로 요청) 추후의 단편화 방지를 위해 steal 을 허용한다. 
+```c
+// order 에 맞는 연속적 page 들을 할당 할 수 있을 때, 할당하기로한 page 들이 
+// 문제가 있는지 검사 및 조치처리등 수행
+// (e.g. _refcount, page clearing, compound page 설정)
+static void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags,
+                            unsigned int alloc_flags)
+{
+    int i;
+    bool poisoned = true;
+
+    for (i = 0; i < (1 << order); i++) {
+        struct page *p = page + i;
+        if (poisoned)
+            poisoned &= page_is_poisoned(p);
+        // order 에 맞는 page 수 만큼 struct page 에 해당하는 page_ext 에 
+        // poisoned flag 가 설정되어 있는지 검사 
+        // 설정되어 있다면 poisoned pattern 을 검사 해 주어야 함
+    }
+
+    post_alloc_hook(page, order, gfp_flags);
+    // 할당해줄 page 를 반환하기 전에 page 관련 속성 및 필드 초기화 
+    //  e.g. _refcount, private 초기화, page extention 기능 설정 시, 
+    //  owner 초기화 등 수행
+    if (!free_pages_prezeroed(poisoned) && (gfp_flags & __GFP_ZERO))
+        for (i = 0; i < (1 << order); i++)
+            clear_highpage(page + i);
+    // page clear 해주어야 될 시, zero filling 수행
+    if (order && (gfp_flags & __GFP_COMP))
+        prep_compound_page(page, order);
+    // compound page 에 대한 요청 상황이라면 즉 THP 등의 할당이라면 
+    // order 정보, dtor 정보등 초기화 및 나머지 tail page 초기화 수행
+
+    /*
+     * page is set pfmemalloc when ALLOC_NO_WATERMARKS was necessary to
+     * allocate the page. The expectation is that the caller is taking
+     * steps that will free more memory. The caller should avoid the page
+     * being used for !PFMEMALLOC purposes.
+     */
+    if (alloc_flags & ALLOC_NO_WATERMARKS)
+        set_page_pfmemalloc(page);
+    else
+        clear_page_pfmemalloc(page);
+}
+```
+**pgrep_new_page** 함수를 통해 buddy 에서 할당받은 page 의 후 처리를 해준다. 
+* 먼저 order 만큼의 page 개수를 순회하며 page poisoning 설정 여부를 검사한다. 
+* **post_alloc_hook** 함수를 통해 order 정보 지우고 _refcount 를 1 로 초기화 하고 page poisoning 이 설정되어 있을 경우 **page_is_poisoned** 함수를 통해 page 를 free 해줄때 채워주었던 poisoned pattenr 을 검사한다. 또한 page owner 정보를 설정해야 될 경우, **struct page_ext** 에 추가한다. 
+* gfp flag 에 zero flag 가 있을 경우 **clear_highpage** 함수를 통해 page 를 zero filling 해준다. 
+* gfp flag 에 __GFP_COMP 가 설정되어 있어 compound page 일 경우,**prep_compound_page 함수를 통해 order 설정 destructor 설정 PG_head 플래그 설정 등을 수행해 준다. 
+```c
+// CONFIG_PAGE_POISONING 이 설정되어 있을 경우에 해당
+bool page_is_poisoned(struct page *page)
+{
+    struct page_ext *page_ext;
+
+    page_ext = lookup_page_ext(page);
+    // CONFIG_PAGE_EXTENSION 이 설정되어 있는 경우..
+    // page_ext 배열에서 struct page 에 해당하는  
+    // struct page_ext entry 를 가져옴
+    if (unlikely(!page_ext))
+        return false;
+
+    return test_bit(PAGE_EXT_DEBUG_POISON, &page_ext->flags);
+    // page_ext 에 PAGE_EXT_DEBUG_POISON 이 설정되어 있는지 검사. 
+    // 설정되어 있다면 page allocation 시, poisoned pattern 을 
+    // 검사 해 주어야 한다. 
+}
+```
+설명 생략
+```c
+// 할당할 page 내의 flag 정보 초기화 수행 및 검사
+inline void post_alloc_hook(struct page *page, unsigned int order,
+                gfp_t gfp_flags)
+{
+    set_page_private(page, 0);
+    // struct page 의 private  을 0 으로 초기화
+    // 할당 되기 전 free list 에서 관리될 때는 private 에 order 정보 저장
+    set_page_refcounted(page);
+    // struct page 의 _refcount 를 1 로 초기화 
+    arch_alloc_page(page, order);
+    // page 할당 관련 arch 별 함수 수행
+    // (s390 arch 만 해당 함수에서 뭔가 함)
+    kernel_map_pages(page, 1 << order, 1);
+    // CONFIG_DEBUG_PAGEALLOC 이 설정 된 경우..
+    kernel_poison_pages(page, 1 << order, 1);
+    // CONFIG_PAGE_POISONING 설정 된 경우 
+    // poisoned pattern 의 변경 여부를 확인하여 
+    // single bit error or page corruption 여부를 검사하고 poisoned flag 지움  
+    kasan_alloc_pages(page, order);
+    set_page_owner(page, order, gfp_flags);
+    // CONFIG_PAGE_OWNER 가 설정되어 있을 경우... 
+    // struct page 에 해당하는 struct page_ext 로부터 offset 만큼 떨어진 위치의 
+    // page_owner 를 가져와 order, gfp_flags 등의 정보들 저장
+}
+```
+설명 생략
+```c
+// compound page 에 필요한 order, free functino 등 설정 
+void prep_compound_page(struct page *page, unsigned int order)
+{
+    int i;
+    int nr_pages = 1 << order;
+
+    set_compound_page_dtor(page, COMPOUND_PAGE_DTOR);
+    // 첫번째 tail page 에 compound page 가 free 될 때 호출될 page destructor      
+    // 함수에 대한 index 를 COMPOUND_PAGE_DTOR 로 설정하여 
+    // compound_page_dtor 형 함수포인터 배열 compound_page_dtors 내의 
+    // 두번째 함수가 호출 되도록 한다. 
+    // (THP,HUGETLBFS 등과는 다름. THP 는 index 3 번, HUGETLBFS 는 2 번임)
+    set_compound_order(page, order);
+    // 첫번째 tail pagedp 할당할 page 의 order 정보 설정
+    __SetPageHead(page);
+    // page flag 에 head page 임을 나타내는 PG_head 설정 
+    for (i = 1; i < nr_pages; i++) {
+        // head page 정보 설정하고, dtor, order 정보 설정했으니 나머지 
+        // 기본적 초기화 다해줌        
+        struct page *p = page + i;
+        set_page_count(p, 0);
+        // _refcount 0 으로 초기화
+        p->mapping = TAIL_MAPPING;
+        set_compound_head(p, page);
+        // tail page 들이 head page 의 주소를 가리킬 수 있도록 해줌
+    }
+    atomic_set(compound_mapcount_ptr(page), -1);
+    // 첫번째 tail page 에 compound page 의 mapcount 초기화
+}
+```
+설명 생략
+```c
+// compound page 의 첫번째 tail page 에  free 될 때 호출될 
+// page destructor  함수에 대한 index 설정
+static inline void set_compound_page_dtor(struct page *page,
+        enum compound_dtor_id compound_dtor)
+{   
+    VM_BUG_ON_PAGE(compound_dtor >= NR_COMPOUND_DTORS, page);
+    page[1].compound_dtor = compound_dtor;
+    // 첫번째 tail page 에 destructor index 정보 저장
+}   
+```
+설명 생략
+```c
+enum compound_dtor_id {
+    NULL_COMPOUND_DTOR, // NULL
+    COMPOUND_PAGE_DTOR, // free_compound_page 
+#ifdef CONFIG_HUGETLB_PAGE
+    HUGETLB_PAGE_DTOR, // free_huge_page 
+#endif
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+    TRANSHUGE_PAGE_DTOR, // free_transhuge_page
+#endif
+    NR_COMPOUND_DTORS,
+};
+
+typedef void compound_page_dtor(struct page *);
+
+compound_page_dtor * const compound_page_dtors[] = {
+    NULL,
+    free_compound_page,
+#ifdef CONFIG_HUGETLB_PAGE
+    free_huge_page,
+#endif
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+    free_transhuge_page,
+#endif
+};
+```
+설명 생략
+```c
+// compound page 의 첫번째 tail page 에 compound page 의 order 정보 설정
+static inline void set_compound_order(struct page *page, unsigned int order)
+{        
+    page[1].compound_order = order;
+}        
+```
+설명 생략
+```c
+// tail page 들에 head  page 의 주소 설정 및 tail page bit 설정
+static __always_inline void set_compound_head(struct page *page, struct page *head)
+{   
+    WRITE_ONCE(page->compound_head, (unsigned long)head + 1);
+    // 여기서 1 추가하는 것은 tail page bit
+}   
+```
+설명 생략
+```c
+__alloc_pages_slowpath 작성 필요
 ```
