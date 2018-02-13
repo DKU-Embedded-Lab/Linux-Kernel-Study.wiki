@@ -1129,16 +1129,172 @@ static unsigned long node_dirty_limit(struct pglist_data *pgdat)
 **node_dirty_limit** 함수는 kernel parameter 에 따라 node 의 file-backed page 로 사용될 수 있는 page 들의 최대 dirty page 제한값을 계산한다. 
 * **node_dirtyable_memory** 함수를 통해 node 내의 가용 dirtyable page(free page - reserve page + file-backed page) 의 수를 계산한다. 
 * vm_dirty_bytes 가 설정되어 있는 경우, 최대 dirty 가능 page 를 전체 노드의 dirty 가능 page (전체 system 의 free page - reserve page + file-backed page) 에서 vm_dirty_bytes 만큼 dirtyable 하므로 현재 노드의 node_memory 대비 dirtyable 을 계산한다. 
-  * 
+  * vm_diray_bytes : global_dirtyable_memory = dirty(구해야 하는 최대 값) : node_memory
+* vm_dirty_bytes 가 설정되어 있지 않은 경우, 비율로 최대 dirty 가능 page 의 수를 계산한다. 
+  * vm_dirty_ratio : 100 = dirty(구해야 하는 최대값) : node_dirty
+* real time task 또는 task 에 PF_LESS_THROTTLE 이 설정된 경우, 급하게 처리되어야 하는 값이므로 최대 경계값을 1/4 만큼 증가시켜준다. 
+  * real time task 는 task->prio 가 **MAX_RT_PRIO** 보다 작은(100보다 작은) 의 값을 가진다. 
 ```c
-node_dirtyable_memory
+// node 내의 dirty page cache 에 사용될 수 있는 page 들의 수 반환
+static unsigned long node_dirtyable_memory(struct pglist_data *pgdat)                                                         
+{   
+    unsigned long nr_pages = 0;                                                                                               
+    int z;                                                                                                                    
+
+    for (z = 0; z < MAX_NR_ZONES; z++) {
+        // node_zones 에서 z 를 더하며 순회 즉 node 내의                                                                      
+        // 모든 zone 을 순회                                                                                                  
+        struct zone *zone = pgdat->node_zones + z;
+
+        if (!populated_zone(zone))                                                                                            
+            continue;
+        // 해당 zone 에 가용 page 가 없는 상태라면 즉 전체 page frame 개수 중                                                 
+        // hole 을 제외한 page frame 이 없다면 다음 zone 검사                                                                 
+    
+        nr_pages += zone_page_state(zone, NR_FREE_PAGES);                                                                     
+        // zone 별 각종 state 의 통계를 관리하는 vm_stat 배열에 저장된 
+        // NR_FREE_PAGES 에 해당되는 값 가져옴 즉 현재 검사하는 ZONE 의 free page                                             
+        // 수를 가져와 더함                                                                                                   
+    }
+    
+    /*
+     * Pages reserved for the kernel should not be considered                                                                 
+     * dirtyable, to prevent a situation where reclaim has to                                                                 
+     * clean pages in order to balance the zones.                                                                             
+     */                                                                                                                       
+    nr_pages -= min(nr_pages, pgdat->totalreserve_pages);
+    // free page 수 에서 OOM 막기 위해 최소한 node 가                                                                         
+    // 가지고 있어햐 하는 free page 수는 제외함                                                                               
+    nr_pages += node_page_state(pgdat, NR_INACTIVE_FILE);
+    // file backed page 용으로 사용중인 victim candidate page 를 더함
+    nr_pages += node_page_state(pgdat, NR_ACTIVE_FILE);
+    // file backed  page 용으로 사용중인 working set hot page 를 더함 
+    return nr_pages;
+}
 ```
+**node_dirtyable_memory** 함수는 현재 node 의 dirty 가 될 수 있는 memory 즉 file-backed page 용도의 page 와 free page 의 합을 반환한다. 
+* node 가 가진 zone 들을 순회한다. 
+  * 순회중인 zone 이 가용 page 즉 hole 을 제외한 present_page 가 없는 zone 이라면 다음 zone 을 검사한다. 
+  * **zone_page_state** 함수를 통해 각 zone 의 통계정보를 관리하는 vm_stat 로 부터 현재 zone 의 free page 수를 받아온다. 
+* 계산한 node 내의 전체 free page 에서 OOM 을 막기 위해 미리 예약된 free page 의 수를 빼준다. 
+* **node_page_state** 함수를 통해 node 의 통계정보를 관리하는 vm_stat 로부터 file-backed page 의 수를 free page 의 수에 더해준다.  
 ```c
-zone_watermark_fast 
+// 현재 zone 인 z 의 free page 가 order 요청이 와도 mark 값보다 작아지게 되는지 검사 
+// order-0 인 page 요청에 대해 fast path 수행
+static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
+        unsigned long mark, int classzone_idx, unsigned int alloc_flags)
+{
+    long free_pages = zone_page_state(z, NR_FREE_PAGES);
+    // 현재 zone 의 free page 수 
+    long cma_pages = 0;
+
+#ifdef CONFIG_CMA
+    /* If allocation can't use CMA areas don't use free CMA pages */
+    if (!(alloc_flags & ALLOC_CMA))
+        cma_pages = zone_page_state(z, NR_FREE_CMA_PAGES);
+    // CMA 영역에서 page 를 받아와야 하는 경우가 아니라면 
+    // CMA 용도의 free page 는 빼주어야 하므로
+    // 현재 zone 의 일반 free page 가 아닌 CMA 영역에 남은 free page 를 가져옴 
+#endif
+
+    /*
+     * Fast check for order-0 only. If this fails then the reserves
+     * need to be calculated. There is a corner case where the check
+     * passes but only the high-order atomic reserve are free. If
+     * the caller is !atomic then it'll uselessly search the free
+     * list. That corner case is then slower but it is harmless.
+     */
+    if (!order && (free_pages - cma_pages) > mark + z->lowmem_reserve[classzone_idx])
+        return true;
+    // order 이 0 인 경우 즉 page 1 개에 대한 요청일때에 대하여 검사  
+    // (전체 free page 수 - CMA 를 위한 free page) > (watermark 값) + (현재 zone 의 reserve free page) 
+    return __zone_watermark_ok(z, order, mark, classzone_idx, alloc_flags,
+                    free_pages);
+} 
 ```
+**zone_watermark_fast** 함수를 통해 order 이 0 인 경우와 아닌 경우를 구분하여 watermark 값인 mark 보다 free page 가 적은지 검사한다. 
+* **zone_page_state** 함수를 통해 zone 의 통계정보를 관리하는 vm_stat 로부터 file-backed page 의 수를 free page 의 수에 더해준다.  
+* **ALLOC_CMA** 가 설정되어 있어 CMA 영역을 통해 free page 를 받아와야 하는 것이 아니라면 CMA 영역의 free page 는 배제하여야 하므로 CMA 영역의 free page 의 수를 받아온다. 
+* order 가 0 일 때, watermark 값보다 커서 할당이 가능한지 구한다. 
+  * 전체 free page - CMA free page - zone 의 reserved page 
+* __zone_watermark_ok 함수를 통해 order 이 1 이상인 경우 및 0 에서 wmark 보다 작은 경우에 대해 검사를 수행한다. 
 ```c
-__zone_watermark_ok
+// 현재 zone 의 free page 가 mark 의 기준 경계값 벗어나는지 검사
+bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+             int classzone_idx, unsigned int alloc_flags,
+             long free_pages)
+{            
+    long min = mark;
+    int o;
+    const bool alloc_harder = (alloc_flags & ALLOC_HARDER);
+    
+    /* free_pages may go negative - that's OK */
+    free_pages -= (1 << order) - 1;
+    // order 요청에 맞게 free_pages 감소
+    if (alloc_flags & ALLOC_HIGH)
+        min -= min / 2;
+    // ALLOC_HIGH 설정시 WMARK_MIN  감소 
+    /*
+     * If the caller does not have rights to ALLOC_HARDER then subtract
+     * the high-atomic reserves. This will over-estimate the size of the
+     * atomic reserve but it avoids a search.
+     */
+    if (likely(!alloc_harder))
+        free_pages -= z->nr_reserved_highatomic;
+    else
+        min -= min / 4;
+    // 설정시 WMARK_MIN 감소 
+#ifdef CONFIG_CMA
+    /* If allocation can't use CMA areas don't use free CMA pages */
+    if (!(alloc_flags & ALLOC_CMA))
+        free_pages -= zone_page_state(z, NR_FREE_CMA_PAGES);
+    // ALLOC_CMA 설정 시, CMA 영역의 free page 수 감소
+#endif
+
+    /*
+     * Check watermarks for an order-0 allocation request. If these
+     * are not met, then a high-order request also cannot go ahead
+     * even if a suitable page happened to be free.
+     */
+    if (free_pages <= min + z->lowmem_reserve[classzone_idx])
+        return false; 
+    // free_page 의 양이 OOM 막기 위해 예약된 lowmem_reserve 를 제외한 min 보다 작다면 
+    // 기준 watermark 보다 작게 되므로 false 반환
+    //
+    /* If this is an order-0 request then the watermark is fine */
+    if (!order)
+        return true;
+        
+    /* For a high-order request, check at least one suitable page is free */
+    for (o = order; o < MAX_ORDER; o++) {
+        // 현재 요청 order 보다 상위 order 의 free_area 순회 
+        struct free_area *area = &z->free_area[o];
+        int mt;
+        
+        if (!area->nr_free)
+            continue;
+        // 상위 order 에 free 없다면 계속 위로
+        if (alloc_harder)
+            return true;
+
+        for (mt = 0; mt < MIGRATE_PCPTYPES; mt++) {
+            if (!list_empty(&area->free_list[mt]))
+                return true;
+        }
+        // pcp list 에도 없는지 검사 
+
+#ifdef CONFIG_CMA
+        if ((alloc_flags & ALLOC_CMA) &&
+            !list_empty(&area->free_list[MIGRATE_CMA])) {
+            return true;
+        }
+#endif
+    }
+    return false;
+}
 ```
+**__zone_watermark_ok** 함수는 order 의 page 를 할당하였을 때, 
+
 ```c
 zone_allows_reclaim
 ```
