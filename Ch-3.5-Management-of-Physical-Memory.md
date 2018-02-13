@@ -760,18 +760,6 @@ buddy allocator 의 핵심 함수인 alloc_pages_nodemask 를 통해 page 를 �
 ```
 위와 같은 water mark flag 등을 통해 **struct zone->watermark** 라는 배열에서 현재 page 요청에 대한 가능여부 판단 또는 할당 후 처리 등을 수행 할 때, 어느 watermark 를 사용할 것인지 정할 수 있으며 default 값은 **WMARK_HIGH** 이다. 현재 free page 의 수가 **WMARK_LOW** 보다 낮아지게 되면 kswapd 가 깨어나 비동기적으로 clean unmapped cache 관련 page 를 회수하며 **WMARK_MIN** 보다 낮아지게 되면 page 를 할당하기 위해 동기적으로 page reclaim, swap 등을 수행한다. kswapd kernel thread 는 free page 의 상태가 **WMARK_HIGH** 에 도달하게 될 때 까지 계속 비동기적으로 수행되고 도달하게 되면 다시 sleep 된다. order 에 해당하는 page 요청이 이러한 경계 기준값을 벗어나는지 판단하기 위해 **zone_watermark_ok** 를 사용한다. 
 ```c
-// 현재 zone 의 free page 가 mark 의 기준 경계값 벗어나는지 검사
-bool zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
-              int classzone_idx, unsigned int alloc_flags)
-{
-    return __zone_watermark_ok(z, order, mark, classzone_idx, alloc_flags,
-                    zone_page_state(z, NR_FREE_PAGES));
-    // zone_page_state 함수를 통해 z 의 statistics 정보중 NR_FREE_PAGES 에 해당하는
-    // free page 의 수를 구함 
-}
-```
-**zone_watermark_ok 함수에서는 **zone_page_state** 함수를 통해 zone 별 통계정보를 관리하는 **zone->vm_stat** 의 첫번째 요소인 현재 zone 의 free page 의 정보를 알아오고 **__zone_watermark_ok** 함수를 통해 mark 라는 watermark 가 현재 free page 의 수에서 OOM 을 막기위해 비상용으로 예약된 **zone->lowmem_reserve** 을 제외한 값보다 큰지 검사한다. 즉 order 에 해당하는 memroy request 가 mark 를 넘는지 검사한다. 
-```c
 struct alloc_context {
     struct zonelist *zonelist;
     // page 할당 실패시 다음 free_area 를 찾을 fallback list 
@@ -841,7 +829,11 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order,
     // ...
 }
 ```
-**__alloc_pages_nodemask** 함수는 page 를 할당받는 핵심 함수로 gfp_mask, order 요청에 맞는 page 를 지정된 nodemask 내의 **free_list** 로부터, zonelist 의 fallback 의 순서에 따라 fallback 되어 할당한다. **prepare_alloc_pages** 함수에서 page 할당 함수 내부적으로 사용할 **struct alloc_context** 를 초기화 및 **should_fail_alloc_page** 함수를 호출하여 fault injection 검사를 수행하고 **finalise_ac** 함수를 통해 현재 page 할당 요청을 담당할 prefered zone 을 결정한다. 그 후 **get_page_from_freelist** 함수를 통해 zone fallback list 들을 순회하며 할당하려는 page 의 order 에 맞는 개수의 page 를 할당하려 시도한다.**get_page_from_freelist** 함수를 통해 page 를 할당받을 수 없을 경우, watermark 보다 남은 free page 의 수가 적거나, buddy 로부터 연속적인 order 개수의 page를 할당 받을 수 없는 등의 경우, **__alloc_pages_slowpath** 함수를 통해 kswapd 또는 kcompactd 등을 통해 synchronous 하게 free page 를 확보 한 후, page 할당이 다시 수행되게 된다. 
+**__alloc_pages_nodemask** 함수는 page 를 할당받는 핵심 함수로 gfp_mask, order 요청에 맞는 page 를 지정된 nodemask 내의 **free_list** 로부터, zonelist 의 fallback 의 순서에 따라 fallback 되어 할당한다. 
+* **prepare_alloc_pages** 함수와 **finalise_ac** 함수를 통해 page 할당 함수 내부적으로 사용할 **struct alloc_context** 를 초기화 및 page 할당 전초과정을 수행하고
+* **get_page_from_freelist** 함수를 통해 zone fallback list 들을 순회하며 할당하려는 page 의 order 에 맞는 개수의 page 를 할당하려 시도한다.
+* FIXME
+* **__alloc_pages_slowpath** 함수에서는 **get_page_from_freelist** 함수를 통해 page 를 할당받을 수 없을 경우(watermark 보다 남은 free page 의 수가 적거나, buddy 로부터 연속적인 order 개수의 page를 할당 받을 수 없는 등의 경우 등), kswapd 또는 kcompactd 등을 통해 synchronous 하게 free page 를 확보 한 후, page 할당이 다시 수행되게 된다. 
 FIXME..
 ```c 
 // struct alloc_context 의 초기화 수행
@@ -887,7 +879,33 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
     return true;
 }   
 ```
-**prepare_alloc_pages** 에서는 page 할당에 사용될 **struct alloc_context** 의 초기화를 수행해 주고, cpuset 설정에 따라 allocation mask 설정을 해준다. 또한 gfp flag 를 검사하여 stall 되고 page fault 가 수행되어야 할 경우, **might sleep** 를 설정하여 다른 task 가 scheduling 될 수 있도록 해주고, **CONFIG_FAIL_PAGE_ALLOC** 이 설정되어 있을 경우 buddy 로부터 page 를 받아오기 전에 미리 설정된 fault injection 의 조건(e.g. max stack depth, virtual address 범위)에 걸리는지 검사한다. 또한 CMA 기능이 설정되어 있을 경우, user page 에 대한 page fault 라면 MIGRATE_MOVABLE 에서 할당 요청 실패가 되어 migrate type 에 대한 fallback 으로 page 할당 요청 시, CMA 영역을 찾아 볼 수 있도록, allocation flag 를 추가한다. 
+**prepare_alloc_pages** 에서는 page 할당 요청하기 전 내부에서 사용될 구조체 초기화 및 page 할당 전의 전초 과정 및 초기화 등을 수행한다.  
+* 먼저 page 할당에 사용될 **struct alloc_context** 의 초기화를 수행해 준다.
+* **gfpflags_to_migratetype** 함수를 통해 gfp_mask 에서 migrate type 관련 gfp flag 를 검사하여 어떤 migrate type 인지 정보를 설정한다. 
+* 아래와 같은 gfp flag 들중 어떤 flag 가 선택되었는지에 따라 어떤 migrate type 인지 결정된다. MOVABLE 또는 RECLAIMABLE 에 속하지 않는다면 UNMOVABLE 이며 page groupe by mobility 기능이 설정되어 있지 않아 user page, kernel page 를 구분하지 않는 경우, 모든 page 가 UNMOVABLE 로 설정된다.
+    ```c
+    #define ___GFP_MOVABLE      0x08u 
+    // MOVABLE page block 의 free_list 에서 할당 요청
+    #define ___GFP_RECLAIMABLE  0x10u
+    // RECLAIMABLE page block 의 free_list 에서 할당 요청
+    ```
+* cpuset 설정여부를 검사한다. 
+  * cpuset 이 설정되어 있을 경우, 각 cpuset 들과 관련된 node 에서만 memory 를 할당 받을 수 있도록 allocation mask 를 추가한다. 
+    ```c
+    #define ___GFP_HARDWALL     0x20000u 
+    // 현재 TASK 에 cpuset memory 할당정책이 설정되어 있다면
+    // process 가 assign 된 CPU 에 해당하는 NODE 
+    // 에서만 page 할당 가능 
+    ```
+* 또한 **might_sleep_if 함수를 통해 gfp flag 를 검사하여 stall 되고 page fault 가 수행되어야 할 경우, **might sleep** 를 설정하여 다른 task 가 scheduling 될 수 있도록 해주고
+  ```c
+  #define ___GFP_DIRECT_RECLAIM   0x400000u 
+  // page 요청시 실패할 경우, direct reclaim 하여 
+  // 할당 요청시 바로 free page 확보해주고 현재 요청 처리한다. 
+  // kcompactd
+  ```
+* **should_fail_alloc_page** 함수를 통해 **CONFIG_FAIL_PAGE_ALLOC** 이 설정되어 있을 경우 buddy 로부터 page 를 받아오기 전에 미리 설정된 fault injection 의 조건(e.g. max stack depth, virtual address 범위)에 걸리는지 검사한다. 
+* 또한 CMA 기능이 설정되어 있을 경우, user page 에 대한 page fault 라면 MIGRATE_MOVABLE 에서 할당 요청 실패가 되어 migrate type 에 대한 fallback 으로 page 할당 요청 시, CMA 영역을 찾아 볼 수 있도록, allocation flag 를 추가한다. 
 ```c
 // zone fallback list 들을 순회하며 page 할당 가능한 zone 을 찾아 page 할당
 //
@@ -1041,24 +1059,77 @@ try_this_zone:
     * **node_dirty_ok** 함수의 계산 과정에서 발생할 수 있는 overhead 를 줄이기 위해 최근 dirty page limit 을 넘은 node 에 대한 정보를 **last_page_dirty_limit** 에 가지고 있는다. 
     * 현재 node 가 node 별 최대 dirty page 비율을 넘어갔는지 검사하며 이를 검사하기 위해 **node_dirty_ok** 함수를 수행하며 제한값을 넘어 갔을 경우 다른 zone 으로 넘어가 검사를 수행한다. 
   * allocation flag 에 따라 **struct zone** 에서 기준값으로 현재 zone 의 free page 수와 비교할 WMARK_HIGH, WMARK_LOW, WMARK_MIN 중 하나의 watermark 값을 가져온다. 
-  ```c
-  #define ALLOC_WMARK_MIN     WMARK_MIN 
-  // zone->watermark[0] 사용
-  #define ALLOC_WMARK_LOW     WMARK_LOW
-  // zone->watermark[1] 사용
-  #define ALLOC_WMARK_HIGH    WMARK_HIGH
-  // zone->watermark[2] 사용                                                                                                                                                          
-  #define ALLOC_NO_WATERMARKS 0x04 /* don't check watermarks at all */                                                                                                                
-  ```
+    ```c
+    #define ALLOC_WMARK_MIN     WMARK_MIN 
+    // zone->watermark[0] 사용
+    #define ALLOC_WMARK_LOW     WMARK_LOW
+    // zone->watermark[1] 사용
+    #define ALLOC_WMARK_HIGH    WMARK_HIGH
+    // zone->watermark[2] 사용 
+    #define ALLOC_NO_WATERMARKS 0x04 /* don't check watermarks at all */                                                                                                                
+    ```
   * **zone_watermark_fast 함수를 통해 설정된 zone 의 free page 양이 order 승수의 page 만큼의 요청를 충족 시킬 수 있는지 즉 mark 값보다 작은지 검사한다. 
     * zone 의 free page 수가 mark 값보다 작을 경우, 먼저 WMARK_HIGH, WMARK_LOW,WMARK_MIN 의 세가지 기준값으로 검사한 것이 아니라면 현재 zone 에서 할당을 수행한다. 
-    * 
+    * NUMA 일 경우(NUMA 가 아니라면 **node_reclaim_mode** 는 0 임), kernel parameter 인 **node_reclaim_mode**
+ (**zone_reclaim_mode** 에서 **node_reclaim_mode** 로 변경됨)이 설정되어 있지 않거나 **zone_allows_reclaim** 함수를 통해 memory 를 할당받으려는 zone이 속한 node 와의 distance 가 기준값인 **RECLAIM_DISTANCE**(default : 30) 보다 작다면 할당 받을 다른 node 및 zone을 찾는다. 
+      * **node_reclaim_mode** 은 page fault 시에 memory pressure 가 높을 경우 즉 free page 가 watermark 값보다 작을 경우, page reclaim 의 동작 여부를 정해 줄 수 있는 kernel parameter 이며 아래와 같은 값들의 조합으로 사용할 수 있다. 
+        * 0 : node reclaim 수행 하지 않음
+        * 1 : node reclaim 수행
+        * 2 : dirty page 을 write back 해주어 node reclaim 수행
+        * 4 : page 를 swap 해주어 node reclaim 수행
+    * 현재 node 에서 reclaim 하도록 설정되어 있거나 node distance 가 너무 먼 경우, 현재 node 에서 **node_reclaim** 함수를 통해 page reclaim 을 수행해 준다. 
+    * page reclaim 이 정상적으로 수행 된 경우, **zone_watermark_ok** 함수를 통해 mark 값을 다시 검사하여 현재 zone 에 page 할당 가능 여부를 검사한다. 
+  * watermark 검사를 통해 order 에 맞는 page 를 할당해 줄 수 있는 free page 가 충분히 존재 할 경우, **rmqueue** 함수를 통해 per-CPU cache 또는 buddy allocator 로부터 page 를 할당받는다. (free page 가 충분히 있어도 order 에 맞는 연속적인 page 가 있다는 것은 아직 알 수 없으므로 **rmqueue** 로부터의 page 할당이 실패할 수 있다.)
+  * page 할당이 성공한 경우 page 를 반환하기 전에 필요한 page 정보 필드들을 초기화 해준다.  (buddy 로부터 할당받은 page 라는 것, compound page 일 경우 추가 설정 등.)
 ```c
-node_dirty_ok
+// node 의 dirty page 가 최대 제한을 넘어가는지 확인하여 반환
+bool node_dirty_ok(struct pglist_data *pgdat)
+{
+    unsigned long limit = node_dirty_limit(pgdat);
+    // pgdat 노드의 dirty page 최대 제한값을 구함.
+    // (kernel parameter 로 설정된 vm_dirty_ratio , vm_dirty_bytes 에 따라 달라짐 )
+    unsigned long nr_pages = 0;
+
+    nr_pages += node_page_state(pgdat, NR_FILE_DIRTY);
+    nr_pages += node_page_state(pgdat, NR_UNSTABLE_NFS);
+    nr_pages += node_page_state(pgdat, NR_WRITEBACK);
+    // node 의 vm_stat 에서 dirty page 관련 정보를 가져온다. 
+    return nr_pages <= limit;
+}
 ```
+**node_dirty_ok** 함수에서는 현재 node 의 dirty page 가 최대 제한 값을 넘는지 확인한다. 
+* **node_dirty_limit 함수를 통해 node 의 최대 제한 dirty page 값을 계산한다. 
+* **node_page_stat** 함수를 통해 node 별 통계 정보를 관리하는 vm_stat 에서 NR_FILE_DIRTY, NR_UNSTABLE_NFS, NR_WRITEBACK 에 해당되는 page 의 수를 가져와 더하고, 최대 제한값을 넘는지 검사한다. 
 ```c
-node_dirty_limit
+// node 의 최대 dirty page 제한값을 계산하여 반환 
+// (LRU 가 per-node 이기 때문에dirty page 도 node 별로 관리됨)
+static unsigned long node_dirty_limit(struct pglist_data *pgdat)
+{
+    unsigned long node_memory = node_dirtyable_memory(pgdat);
+    // (NR_FREE_PAGES - lowmem reserve) + NR_ACTIVE_FILE + NR_INACTIVE_FILE 값 
+    // 즉 현재 dirty page + dirtyable free page
+    struct task_struct *tsk = current;
+    unsigned long dirty;
+
+    if (vm_dirty_bytes)
+        dirty = DIV_ROUND_UP(vm_dirty_bytes, PAGE_SIZE) *
+            node_memory / global_dirtyable_memory();
+    // vm_dirty_bytes 가 설정되어 있다면 비율이 아닌 절대값으로 처리  
+    else
+        dirty = vm_dirty_ratio * node_memory / 100;
+    // 설정되어 있지 않다면 비율로 처리
+
+    if (tsk->flags & PF_LESS_THROTTLE || rt_task(tsk))
+        dirty += dirty / 4;
+    // task 가 real time task 즉 100 이하의 priority 가지는 task 라면 
+    // 25 % 정도 추가해줌
+    return dirty;
+}
 ```
+**node_dirty_limit** 함수는 kernel parameter 에 따라 node 의 file-backed page 로 사용될 수 있는 page 들의 최대 dirty page 제한값을 계산한다. 
+* **node_dirtyable_memory** 함수를 통해 node 내의 가용 dirtyable page(free page - reserve page + file-backed page) 의 수를 계산한다. 
+* vm_dirty_bytes 가 설정되어 있는 경우, 최대 dirty 가능 page 를 전체 노드의 dirty 가능 page (전체 system 의 free page - reserve page + file-backed page) 에서 vm_dirty_bytes 만큼 dirtyable 하므로 현재 노드의 node_memory 대비 dirtyable 을 계산한다. 
+  * 
 ```c
 node_dirtyable_memory
 ```
@@ -1076,6 +1147,18 @@ node_reclaim
 ```
 ```c
 zone_watermark_ok
+
+// 현재 zone 의 free page 가 mark 의 기준 경계값 벗어나는지 검사
+bool zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+              int classzone_idx, unsigned int alloc_flags)
+{
+    return __zone_watermark_ok(z, order, mark, classzone_idx, alloc_flags,
+                    zone_page_state(z, NR_FREE_PAGES));
+    // zone_page_state 함수를 통해 z 의 statistics 정보중 NR_FREE_PAGES 에 해당하는
+    // free page 의 수를 구함 
+}
+```
+**zone_watermark_ok** 함수에서는 **zone_page_state** 함수를 통해 zone 별 통계정보를 관리하는 **zone->vm_stat** 의 첫번째 요소인 현재 zone 의 free page 의 정보를 알아오고 **__zone_watermark_ok** 함수를 통해 mark 라는 watermark 가 현재 free page 의 수에서 OOM 을 막기위해 비상용으로 예약된 **zone->lowmem_reserve** 을 제외한 값보다 큰지 검사한다. 즉 order 에 해당하는 memroy request 가 mark 를 넘는지 검사한다. 
 ```
 ```c
 rmqueue
