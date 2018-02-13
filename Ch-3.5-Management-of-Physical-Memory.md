@@ -1041,8 +1041,18 @@ try_this_zone:
     * **node_dirty_ok** 함수의 계산 과정에서 발생할 수 있는 overhead 를 줄이기 위해 최근 dirty page limit 을 넘은 node 에 대한 정보를 **last_page_dirty_limit** 에 가지고 있는다. 
     * 현재 node 가 node 별 최대 dirty page 비율을 넘어갔는지 검사하며 이를 검사하기 위해 **node_dirty_ok** 함수를 수행하며 제한값을 넘어 갔을 경우 다른 zone 으로 넘어가 검사를 수행한다. 
   * allocation flag 에 따라 **struct zone** 에서 기준값으로 현재 zone 의 free page 수와 비교할 WMARK_HIGH, WMARK_LOW, WMARK_MIN 중 하나의 watermark 값을 가져온다. 
+  ```c
+  #define ALLOC_WMARK_MIN     WMARK_MIN 
+  // zone->watermark[0] 사용
+  #define ALLOC_WMARK_LOW     WMARK_LOW
+  // zone->watermark[1] 사용
+  #define ALLOC_WMARK_HIGH    WMARK_HIGH
+  // zone->watermark[2] 사용                                                                                                                                                          
+  #define ALLOC_NO_WATERMARKS 0x04 /* don't check watermarks at all */                                                                                                                
+  ```
   * **zone_watermark_fast 함수를 통해 설정된 zone 의 free page 양이 order 승수의 page 만큼의 요청를 충족 시킬 수 있는지 즉 mark 값보다 작은지 검사한다. 
-    * zone 의 free page 수가 mark 값보다 작을 경우, 먼저 WMARK_HIGH, WMARK_LOW,WMARK_MIN 의 세가지 기준값으로 검사한 것이 아니라면
+    * zone 의 free page 수가 mark 값보다 작을 경우, 먼저 WMARK_HIGH, WMARK_LOW,WMARK_MIN 의 세가지 기준값으로 검사한 것이 아니라면 현재 zone 에서 할당을 수행한다. 
+    * 
 ```c
 node_dirty_ok
 ```
