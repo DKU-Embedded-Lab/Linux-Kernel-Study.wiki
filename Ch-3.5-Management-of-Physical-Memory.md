@@ -2278,3 +2278,6 @@ static __always_inline void set_compound_head(struct page *page, struct page *he
 ```c
 __alloc_pages_slowpath 작성 필요
 ```
+## 3.5.6 Freeing Pages
+## 3.5.7 Allocation of Discontiguous Pages ins the Kernel
+## 3.5.8 Kernel Mappings
