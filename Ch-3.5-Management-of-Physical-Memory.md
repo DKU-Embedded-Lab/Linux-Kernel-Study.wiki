@@ -1477,6 +1477,7 @@ static struct page *rmqueue_pcplist(struct zone *preferred_zone,
       // list 의 page 수
       int high;       /* high watermark, emptying needed */
       // count 가 넘으면 안되는 값 즉 count < high 이어야 함
+      // high 를 넘게될 경우, batch 만큼 buddy 에게 다시 돌려줌
       int batch;      /* chunk size for buddy add/remove */
       // list 가 비게 될 때, buddy 로부터 한번에 받아올 page pool 내의 
       // page 개수
