@@ -1477,7 +1477,7 @@ static struct page *rmqueue_pcplist(struct zone *preferred_zone,
       // list 의 page 수
       int high;       /* high watermark, emptying needed */
       // count 가 넘으면 안되는 값 즉 count < high 이어야 함
-      // high 를 넘게될 경우, batch 만큼 buddy 에게 다시 돌려줌
+      // high 를 넘게될 경우, batch 만큼 buddy 에게 다시 돌려줌(lazy coalescing)
       int batch;      /* chunk size for buddy add/remove */
       // list 가 비게 될 때, buddy 로부터 한번에 받아올 page pool 내의 
       // page 개수
@@ -2160,7 +2160,9 @@ bool page_is_poisoned(struct page *page)
     // 검사 해 주어야 한다. 
 }
 ```
-설명 생략
+**page_is_poisoned** 함수는 CONFIG_PAGE_POISONING 이 설정되어 있지 않다면 단순 false 를 반환하지만, 설정되어 있다면 현재 page 가 poisoning 이 되어 있는지 검사를 수행한다. 
+* **lookup_page_ext** 함수를 통해 parameter 로 주어진 page 에해당하는 **struct page_ext** 를 찾는다. (**struct page** 에 대한 부가적인 정보를 나타내기 위해 사용용)
+* page 에 대한 **struct page_ext** 가 없다면 false 를 반환하고 있다면, **PAGE_EXT_DEBUG_POISON** bit 가 설정되어 있는지 검사한다. 
 ```c
 // 할당할 page 내의 flag 정보 초기화 수행 및 검사
 inline void post_alloc_hook(struct page *page, unsigned int order,
@@ -2187,7 +2189,15 @@ inline void post_alloc_hook(struct page *page, unsigned int order,
     // page_owner 를 가져와 order, gfp_flags 등의 정보들 저장
 }
 ```
-설명 생략
+**post_alloc_hook** 함수는 buddy 로부터 받은 page 를 할당해 주어 user 또는 kernel 이 사용하기 전에 필요한 초기화 및 검사를 수행한다. 
+* **set_page_private** 함수를 통해 buddy 에 page 가 있을때 order 정보를 나타내던 **struct page** 의 private 필드를 0 으로 초기화 해준다. 
+* **set_page_refcounted** 함수를 통해 현재 page 를 할당해주어 사용할 것이므로 **struct page** 의 _refcount 필드를 1로 초기화 해준다. 
+* **arch_alloc_pages** 함수를 통해 architecture 별 page 할당 관련 mechanism 을 수행한다. (v4.11 에서는 s390 만 수행)
+* **kernel_map_pages** 는 ... pass..
+* **kernel_poison_pages** 함수를 통해 CONFIG_PAGE_POISONING 설정 시, buddy 로 부터 받은 page 에 대해 poisoning 검사를 수행하여 해당 page 가 그전에 free 될때, write 된 poison pattern 을 기반으로 bit error / memory corruption 을 검사한다. 
+* **kasan_alloc_pages** 함수는 ... pass.. 
+* **set_page_owner** 함수를 통해 CONFIG_PAGE_OWNER 가 설정되어 있을 시, **struct page** 에 해당하는 아래와 같은 추가 정보를 가질
+ **struct page_owner** 를 **struct pglist_data** 로부터 찾아 **struct page_owner** 가 들어있는 위치에서 offset 만큼 이동하여 **struct page_ext** 를 찾고, 할당될 때의 gfp flag 정보, order 정보 등의 debugging 정보를 설정한다. 
 ```c
 // compound page 에 필요한 order, free functino 등 설정 
 void prep_compound_page(struct page *page, unsigned int order)
@@ -2219,7 +2229,14 @@ void prep_compound_page(struct page *page, unsigned int order)
     // 첫번째 tail page 에 compound page 의 mapcount 초기화
 }
 ```
-설명 생략
+**pgrep_compound_page** 함수를 통해 compound page 라면 설정되어야 할 값들을 초기화 해준다. 
+* **set_compound_page_dtor** 함수를 통해 compound page 내의 하나의 page 가 free 되거나 mlock 등의 이유로 page attribute 가 변경되어야 할 때, compound page 가 destruct 되어야 하므로 호출될 destructor 함수를 첫번째 tail page 에 설정한다.
+* **set_compound_order** 함수를 통해 첫번째 tail page 에 해당 compound page 의 order 정보를 기록한다. 
+* **__SetPageHead** 함수를 통해 compound page 에서의 head page 임을 나타내는 플래그인 PG_head 를 head page 에 설정한다. 
+* compound page 이므로 page 의 수만큼 순회하며 tail page 에 공통적으로 초기화되어야 할 정보들을 추가한다. 
+  * **set_page_count 함수를 통해 compound page 는 하나로 사용되어 head page 의 reference count 를 증가시켜 주었으므로, tail page 들의 reference count 는 0 으로 초기화하며 마찬가지로 하나로 사용되므로 **struct address_space** 또는 **struct anon_vma** 용도로 사용되지 않을 mapping 정보를 **TAIL_MAPPING** 으로 설정해 준다. 
+  * **set_compound_head** 함수를 통해 tail page 들이 head page 의 주소를 알 수 있도록 각 tail page 의 **struct page** 의 compound_head 라는 필드에 head page 로의 주소를 write 해준다. 
+* 각 tail page 들의 공통적인 정보를 초기화 해준 후, **compound_mapcount_ptr** 함수를 통해 compound page 의 mapcount 를 -1 로 초기화해준다. pte 에 mapping 된 수를 나타내는 mapcount 는 compound page 의 경우 **struct page** 의 mapcount 가 아닌 첫번재 tail page 의 compound_mapcount 필드에 초기화해준다. 
 ```c
 // compound page 의 첫번째 tail page 에  free 될 때 호출될 
 // page destructor  함수에 대한 index 설정
@@ -2231,43 +2248,49 @@ static inline void set_compound_page_dtor(struct page *page,
     // 첫번째 tail page 에 destructor index 정보 저장
 }   
 ```
-설명 생략
-```c
-enum compound_dtor_id {
-    NULL_COMPOUND_DTOR, // NULL
-    COMPOUND_PAGE_DTOR, // free_compound_page 
-#ifdef CONFIG_HUGETLB_PAGE
-    HUGETLB_PAGE_DTOR, // free_huge_page 
-#endif
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-    TRANSHUGE_PAGE_DTOR, // free_transhuge_page
-#endif
-    NR_COMPOUND_DTORS,
-};
+**set_compound_page_dtor** 함수를 통해 struct page 의 destructor 함수를 등록해 준다. 
+* base page 가아닌 compound page 와 같은 형식의 transparent huge page, hugetlbfs 등은 각자의 고유한 destructor 함수를 첫번째 tail page 함수에 등록해 주며, 등록할 destructor 의 종류는 아래와 같이 **enum compound_dtor_id** 로 전달되며 
+  ```c
+  enum compound_dtor_id {
+      NULL_COMPOUND_DTOR,
+      // NULL 
+      COMPOUND_PAGE_DTOR,
+      // free_compound_page 의 base page 전환 함수
+  #ifdef CONFIG_HUGETLB_PAGE
+      HUGETLB_PAGE_DTOR,
+      // free_huge_page 의 base page 전환 함수
+  #endif
+  #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+      TRANSHUGE_PAGE_DTOR,
+      // free_transhuge_page 의 base page 전환 함수
+  #endif
+      NR_COMPOUND_DTORS,
+  };
+  
+  typedef void compound_page_dtor(struct page *);
 
-typedef void compound_page_dtor(struct page *);
-
-compound_page_dtor * const compound_page_dtors[] = {
-    NULL,
-    free_compound_page,
-#ifdef CONFIG_HUGETLB_PAGE
-    free_huge_page,
-#endif
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-    free_transhuge_page,
-#endif
-};
-```
-설명 생략
+  // compound page 형들인 THP, hugetlbfs, compound page 의 경우 각각 
+  // 다른 free mechanism 을 가지며 각각 page allocation 될 때 어떤 
+  // destructor 함수가 설정될지 page->compound_dtor 에 아래 함수들로의 
+  // index 가 설정됨
+  compound_page_dtor * const compound_page_dtors[] = {
+      NULL,
+      free_compound_page,
+  #ifdef CONFIG_HUGETLB_PAGE
+      free_huge_page,
+  #endif
+  #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+      free_transhuge_page,
+  #endif
+  };
+  ```
+  전달된 destructor 함수 index 에 따라 **compound_page_dtor** 형 함수포인터 배열인 **compound_page_dtors[]** 에 설정된 함수가 등록된다.
 ```c
 // compound page 의 첫번째 tail page 에 compound page 의 order 정보 설정
 static inline void set_compound_order(struct page *page, unsigned int order)
 {        
     page[1].compound_order = order;
 }        
-```
-설명 생략
-```c
 // tail page 들에 head  page 의 주소 설정 및 tail page bit 설정
 static __always_inline void set_compound_head(struct page *page, struct page *head)
 {   
@@ -2275,10 +2298,373 @@ static __always_inline void set_compound_head(struct page *page, struct page *he
     // 여기서 1 추가하는 것은 tail page bit
 }   
 ```
-설명 생략
+**set_compound_order** 함수와 **set_compound_head** 함수를 통해 compound page 의 tail page 임을 나타내는 방법인 order 정보를 기록하고 head page 의 주소설정 및 0-bit 를 설정하여 초기화 한다. 
+
 ```c
 __alloc_pages_slowpath 작성 필요
 ```
 ## 3.5.6 Freeing Pages
-## 3.5.7 Allocation of Discontiguous Pages ins the Kernel
+per-CPU Cache 또는 buddy allocator 로부터 받은 page 를 다시 per-CPU cache, buddy allocator 에게 반환하는 과정은 __free_pages 를 통해 수행된다. 
+```c
+// order 크기의 struct page 를 할당해제하여 
+// buddy 또는 per-CPU cache 에 돌려줌
+void __free_pages(struct page *page, unsigned int order)
+{           
+    if (put_page_testzero(page)) {
+    // free 해주려는 page 의 reference count 가 0 인지 검사. 
+    // _refcount 를 1 감소한 값이 0이라면 true
+    // (현재 page struct 에 대한 사용자가 없는지 검사)
+        if (order == 0)
+            free_hot_cold_page(page, false);
+        // page 가 1개라면 per-CPU cache 에 page 돌려주며 
+        // 다시 쓰일 가능성 높은 hot 으로 돌려줌
+        else
+            __free_pages_ok(page, order);
+        // page 가 2개 이상이라면 buddy 에게 page 돌려줌
+    }
+}
+```
+**__free_pages** 함수를 통해 할당해제할 page 를 per-CPU 또는 buddy allocator 에게 반환한다. 
+* **put_page_testzero** 함수를 통해 reference count 를 1 감소한 값이 0 인지 검사하여 0 이라면
+  * page 1 개 반환일 경우, **free_hot_cold_page** 함수를 통해 per-CPU cache 에게 page 를 반환한다. 
+  * page 2 개 이상 반환일 경우, **__free_pages_ok** 함수를 통해 buddy allocator 에게 반환하는 **free_one_page** 함수를 호출한다. 
+```c
+// 할당되어 있던 1 개의 page 를 per-CPU cache 에 돌려줌 
+// per-CPU 의 page 가 high 제한을 넘으면 buddy 에게 batch 만큼 돌려줌
+void free_hot_cold_page(struct page *page, bool cold)
+{
+    struct zone *zone = page_zone(page);
+    struct per_cpu_pages *pcp;
+    unsigned long flags; 
+    unsigned long pfn = page_to_pfn(page);
+    int migratetype;
+    
+    if (!free_pcp_prepare(page))
+        return;
+    // page free 수행 전 page 에 대해 bad page 여부 검사
+    migratetype = get_pfnblock_migratetype(page, pfn);
+    // page 가 속한 page block 의 migrate type 을 가져옴
+    set_pcppage_migratetype(page, migratetype);
+    // struct page 의 index 에 page 가 속해있던 page block 의 
+    // migratetype 을 설정
+    local_irq_save(flags);
+    __count_vm_event(PGFREE);
+    
+    /*
+     * We only track unmovable, reclaimable and movable on pcp lists.
+     * Free ISOLATE pages back to the allocator because they are being
+     * offlined but treat RESERVE as movable pages so we can get those
+     * areas back if necessary. Otherwise, we may have to free
+     * excessively into the page allocator
+     */
+    if (migratetype >= MIGRATE_PCPTYPES) {
+        // per-CPU cache 에서 관리되는 migratetype 의 범위를 벗어난다면 
+        if (unlikely(is_migrate_isolate(migratetype))) {
+            // MIGRATE_ISOLATE 라면 buddy 로 들어가게됨 
+            free_one_page(zone, page, pfn, 0, migratetype);
+            goto out;
+        }   
+        // CONFIG_CMA 라면 MIGRATE_MOVABLE 이라고 재설정
+        migratetype = MIGRATE_MOVABLE;
+    }   
+    
+    pcp = &this_cpu_ptr(zone->pageset)->pcp;
+    // per-CPU cache struct 인 struct per_cpu_pages 를 가져와서
+    if (!cold)
+        list_add(&page->lru, &pcp->lists[migratetype]);
+        // hot free 일 경우, list 의 앞에 추가해 주고
+    else
+        list_add_tail(&page->lru, &pcp->lists[migratetype]);
+        // cold free 일 경우, list 의 뒤에 추가해 줌 
+    pcp->count++;
+    // 현재 per-CPU 가 가진 free page 수 증가
+    if (pcp->count >= pcp->high) {
+        // free page limit 보다 높게 된다면..
+        unsigned long batch = READ_ONCE(pcp->batch);
+        // batch 값만큼의 page 를 buddy 에게 돌려줌
+        free_pcppages_bulk(zone, batch, pcp);
+        pcp->count -= batch;
+        // free page 수 감소
+    }
+
+out:
+    local_irq_restore(flags);
+}
+```
+**free_hot_cold_pages** 함수를 통해 1 개의 page 를 per-CPU cache 에 반환하며 per-CPU cache 내의 page 가 설정해둔 제한값인 high
+ 보다 커지게 되면 batch 만큼의 page 를 buddy 에게 돌려준다. 
+* **free_pcp_prepare** 함수를 통해 per-CPU cache 로 반환하기 전 single bit error, memory corruption 등의 bad page 검사를 수행한다. 
+* per-CPU cache 에서 관리하는 migrate type 보다 큰 migrate type 의 반환일 경우(MIGRATE_ISOLATE 또는 MIGRATE_CMMA)
+  * MIGRATE_ISOLATE 의 page 반환이라면 per-CPU cache 에 주지 않고, **free_one_page** 함수를 통해 바로 buddy allocator 에게 반환한다. 
+  * MIGRATE_CMA 일 경우, page 를 MIGRATE_MOVABLE 로 반환할 수 있도록 migratetype 을 재설정 한다. 
+* per-CPU cache 인 **struct per_cpu_pages** 를 가져와 hot page 일 경우, list 의 앞에 추가해 주고, cold 일 경우 끝에 추가해 주고 counter 를 증가시킨다. 
+* 추가한 결과 per-CPU cache 가 가진 page 의 수가 limit 값인 high 보다 높아진다면 **free_pages_bulk** 함수를 통해 batch 만큼의 page 를 buddy allocator 에게 돌려준다. 
+```c
+free_pcp_prepare
+```
+ */
+// per-CPU cache 인 pcp 에서 count 만큼의 page 를 migratetype 별로 
+// RR 방식으로 buddy 에게 돌려줌
+static void free_pcppages_bulk(struct zone *zone, int count,
+                    struct per_cpu_pages *pcp)
+{
+    int migratetype = 0;
+    int batch_free = 0;
+    unsigned long nr_scanned;
+    bool isolated_pageblocks;
+
+    spin_lock(&zone->lock);
+    isolated_pageblocks = has_isolate_pageblock(zone);
+    // zone 에 isolate 된 page block 있는지 여부
+    nr_scanned = node_page_state(zone->zone_pgdat, NR_PAGES_SCANNED);
+    // vm_stat 에서 최근 page reclaim 된 후, scan 된 page 의 수를 알아옴 
+    if (nr_scanned)
+        __mod_node_page_state(zone->zone_pgdat, NR_PAGES_SCANNED, -nr_scanned);
+        // scan 된 page 있을 경우.. counter 값을 다시 빼줌.
+    while (count) {
+        // batch 수의 page 를 per-CPU cache 에서 buddy 로 옮기는데 
+        // MIGRATE_PCPTYPES 까지의  수 즉 per-CPU 에서 관리되는 migratetype 만큼 
+        // round-robin 방식으로 buddy 에게 돌려줌
+        struct page *page;
+        struct list_head *list;
+
+        /*
+         * Remove pages from lists in a round-robin fashion. A
+         * batch_free count is maintained that is incremented when an
+         * empty list is encountered.  This is so more pages are freed
+         * off fuller lists instead of spinning excessively around empty
+         * lists
+         */
+        do {
+            batch_free++;
+            if (++migratetype == MIGRATE_PCPTYPES)
+                migratetype = 0;
+            list = &pcp->lists[migratetype];
+            // migratetype 에 해당되는 per-CPU cache 를 순회 
+            // MIGRATE_MOVABLE 부터 per-CPU cache 가져오고 비어있지 않다면 buddy 로 옮김 
+            //              MIGRATE_MOVABLE -> MIGRATE_RECLAIMABLE -> MIGRATE_PCPTYPES=>MIGRATE_UNMOVABLE
+            // migratetype         1                  2                      3=>0
+        } while (list_empty(list));
+
+        /* This is the only non-empty list. Free them all. */
+        if (batch_free == MIGRATE_PCPTYPES)
+            batch_free = count;
+
+        do {
+            int mt; /* migratetype of the to-be-freed page */
+
+            page = list_last_entry(list, struct page, lru);
+            // per-CPU list 에서 cold page 를 가져와
+            /* must delete as __free_one_page list manipulates */
+            list_del(&page->lru);
+            // list 에서 제거
+            mt = get_pcppage_migratetype(page);
+            // 제거할 page 의 migratetype
+            /* MIGRATE_ISOLATE page should not go to pcplists */
+            VM_BUG_ON_PAGE(is_migrate_isolate(mt), page);
+            /* Pageblock could have been isolated meanwhile */
+            if (unlikely(isolated_pageblocks))
+                mt = get_pageblock_migratetype(page);
+                // isolated_pageblocks 설정 시, page 가 속한 page block 의 
+                // migrate type 을 받아옴
+
+            if (bulkfree_pcp_prepare(page))
+                continue;
+                // CONFIG_DEBUG_VM 설정 시, free 해줄 page 에 대해 
+                // bad page 검사 수행
+
+            __free_one_page(page, page_to_pfn(page), zone, 0, mt);
+            // mt 의 migratetype 인 order-0 짜리 page 를 buddy 로 돌려줌 
+            trace_mm_page_pcpu_drain(page, 0, mt);
+        } while (--count && --batch_free && !list_empty(list));
+        // free 해주어야 할 page 가 남아있고, list 가 비어있지 않으며 
+        // batch_free 에 따라 이 list에서 계속 free 할지 결정. 
+        //  - batch_free : 앞의 list 가 비어있어서 넘아갔다면 현재의 list 가 
+        //    비지 않았을 시, 앞의 list 에서 free 해줄 몫까지 free 해줌 
+        //  => batch 가 9 개이고, migratetype 이 각각 아래와 같이 free per-CPU page 
+        //     있다고 할 시...
+        // MIGRATE_UNMOVABLE    : 3 개
+        // MIGRATE_MOVABLE      : 6 개 
+        // MIGRATE_RECLAIMABLE  : 0 개
+        //
+        // MIGRATE_UNMOVABLE      | 2  3 | 5    | X   
+        // MIGRATE_MOVABLE      1 | 4    | 6  7 | 8  9
+        // MIGRATE_RECLAIMABLE  X | X    | X    | X
+    }
+    spin_unlock(&zone->lock);
+}
+```
+**free_batches_bulk** 함수를 통해 count 만큼의 page 를 pcp 로부터 zone 의 free_area 즉 buddy allocator 에게 반환하며 Round Robin 방식으로 여러 migrate type 의 page 들이 골고루 반환될 수 있도록 한다. 
+* zone 에 isolated 된 page 가 있는지 검사 및 vm_stat 의 counter 를 reset 해주고
+* buddy 로 반환할 count 만큼 loop 를 돈다.
+  * count 만큼의 page 를 반환 할 때, per-CPU 에서 관리되는 MIGRATE_MOVABLE, MIGRATE_UNMOVABLE, MIGRATE_RECLAIMABLE 의 세가지 type 의 비어있지 않은 list 를 순서대로 찾는다. 
+  * batch_free 는 한 migrate type 의 list 에 page 가 없을 시(list 가 비어있게 되면) 다음 migrate type 들이 그전 비어서 반환하지 못하게 되는 migrate type 의 몫까지 반환해 줄 수 있도록 해주는 변수로, list 를 모두 검사 하였는데, **MIGRATE_PCPTYPES** 와 같게 된다면 추후 그 list 에서 count 값만큼 모두 page 를 반환하도록 해주기 위해 batch_free 값을 반환할 page 수인 count 로 초기화 한다. 
+  * per-CPU cache 의 list 에서 page 를 받아와 연결고리를 삭제하고, 반환할 page 가 속한 page block 의 migrate type 의 buddy free list 로 반환할 수 있도록 mt 를 먼저 설정한다.
+  * isolated page block 이 있다면 mt 값을 page block 의 migrate type 이 아니라 그 page 가 속한 migrate type 으로 재설정 한다. 
+  * **bulk_pcp_prepare** 함수를 통해 buddy 로 반환할 page 의 bad page 검사를 수행하고
+  * **__free_one_page** 함수를 통해 1 개의 order-0 page 를 mt type 의 migrate type 으로 반환한다. 
+```c
+// buddy allocator 의 core free function 
+// migratetype 의 buddy free list 로 반환하며 freebuddy page 가 있다면 
+// 상위 order 와 merging 해주어 반환 수행
+static inline void __free_one_page(struct page *page,
+        unsigned long pfn,
+        struct zone *zone, unsigned int order,
+        int migratetype)
+{
+    unsigned long combined_pfn;
+    unsigned long uninitialized_var(buddy_pfn);
+    // uninitialised 되어있다고 미리 알림. 즉 warning 없앰
+    struct page *buddy;
+    unsigned int max_order;
+
+    max_order = min_t(unsigned int, MAX_ORDER, pageblock_order + 1);
+
+    VM_BUG_ON(!zone_is_initialized(zone));
+    VM_BUG_ON_PAGE(page->flags & PAGE_FLAGS_CHECK_AT_PREP, page);
+
+    VM_BUG_ON(migratetype == -1);
+    if (likely(!is_migrate_isolate(migratetype)))
+        __mod_zone_freepage_state(zone, 1 << order, migratetype);
+        // MIGRATE_ISOLATE 가 아닌 경우, vm_stat 증가
+    VM_BUG_ON_PAGE(pfn & ((1 << order) - 1), page);
+    VM_BUG_ON_PAGE(bad_range(zone, page), page);
+
+continue_merging:
+    while (order < max_order - 1) {
+        buddy_pfn = __find_buddy_pfn(pfn, order);
+        // 할당 해제 하려는 order 크기 page 의
+        // pfn 에 해당하는 buddy page pfn 찾음
+        buddy = page + (buddy_pfn - pfn);
+        // buddy page frame 에 해당되는 struct page 를 구함
+        // (buddy_pfn - pfn 이 음수일 수도 있음) 
+        //
+        // CONFIG_HOLES_IN_ZONE 이 설정되어 있다면 
+        // 즉 ZONE 안에 hole 이 있을 수 있다면
+        if (!pfn_valid_within(buddy_pfn))
+            goto done_merging;
+            // buddy 가 hole 가지고 있음 더이상 merging 불가능
+
+        // hole 있는 page 도 아니니 free page 인지 검사
+        if (!page_is_buddy(page, buddy, order))
+            goto done_merging;
+            // buddy page frame 이 buddy 가 아님 
+            // 즉 free page frame 이 아님 더이상 merging 불가능
+        /*
+         * Our buddy is free or it is CONFIG_DEBUG_PAGEALLOC guard page,
+         * merge with it and move up one order.
+         */
+        // buddy page 가 hole 도아니고, buddy allocator 에 있는 free page 임 
+        if (page_is_guard(buddy)) {
+            // buddy 가 guard page 라면..
+            clear_page_guard(zone, buddy, order, migratetype);
+            // guard page 나타내는 bit clear 및 
+            // buddy 에 기록된 order 정보 0 으로 초기화
+        } else {
+            // guard page 가 아니라 그냥 buddy page 라면 
+            list_del(&buddy->lru);
+            // free page list 에서 제거 
+            zone->free_area[order].nr_free--;
+            // free page list 에서의 free page group 수 감소
+            rmv_page_order(buddy);
+            // buddy 에 PG_buddy bit clear 및 order 정보 clear  
+            // 즉 buddy page 가 buddy allocator 에 속해있다는 flag 들 삭제
+        }
+        combined_pfn = buddy_pfn & pfn;
+        // 두 buddy 의 leading page frame 구함
+        page = page + (combined_pfn - pfn);
+        // leading page frame 의 struct page 구함
+        pfn = combined_pfn;
+        order++;
+        // 합쳐주기 위해 order 증가
+    }
+    if (max_order < MAX_ORDER) {
+        /* If we are here, it means order is >= pageblock_order.
+         * We want to prevent merge between freepages on isolate
+         * pageblock and normal pageblock. Without this, pageblock
+         * isolation could cause incorrect freepage or CMA accounting.
+         *
+         * We don't want to hit this code for the more frequent
+         * low-order merging.
+         */
+        if (unlikely(has_isolate_pageblock(zone))) {
+            // isolated 된 pageblock 이 있다면.. pass
+            int buddy_mt;
+
+            buddy_pfn = __find_buddy_pfn(pfn, order);
+            buddy = page + (buddy_pfn - pfn);
+            buddy_mt = get_pageblock_migratetype(buddy);
+
+            if (migratetype != buddy_mt
+                    && (is_migrate_isolate(migratetype) ||
+                        is_migrate_isolate(buddy_mt)))
+                goto done_merging;
+        }
+        max_order++;
+        goto continue_merging;
+    }
+
+done_merging:
+    set_page_order(page, order);
+    // 증가된 새로운 order 정보 기록하고.
+    /*
+     * If this is not the largest possible page, check if the buddy
+     * of the next-highest order is free. If it is, it's possible
+     * that pages are being freed that will coalesce soon. In case,
+     * that is happening, add the free page to the tail of the list
+     * so it's less likely to be used soon and more likely to be merged
+     * as a higher order page
+     */
+    if ((order < MAX_ORDER-2) && pfn_valid_within(buddy_pfn)) {
+        struct page *higher_page, *higher_buddy;
+        combined_pfn = buddy_pfn & pfn;
+        higher_page = page + (combined_pfn - pfn);
+        buddy_pfn = __find_buddy_pfn(combined_pfn, order + 1);
+        higher_buddy = higher_page + (buddy_pfn - combined_pfn);
+        if (pfn_valid_within(buddy_pfn) &&
+            page_is_buddy(higher_page, higher_buddy, order + 1)) {
+            list_add_tail(&page->lru,
+                &zone->free_area[order].free_list[migratetype]);
+            // 상위에 또 합칠 수 있는 page 가 발견된면 cold page 로 추가
+            goto out;
+        }
+    }
+
+    list_add(&page->lru, &zone->free_area[order].free_list[migratetype]);
+    // hot page 로 free list 에 page 추가
+out:
+    zone->free_area[order].nr_free++;
+}
+```
+**__free_one_page** 함수를 통해 page 반환 시, order 가 1 이상일 경우, 또는 per-CPU cache 에서 buddy 로 page 를 반환하는 경우에 대해 반환할 migratetype 의 order 크기 page 를 free buddy page 여부를 확인하여 merging 해주어 가능한 큰 연속적인 free page list 로 구성하여 buddy 에 반환해준다.
+* 반환할 order 에 MAX_ORDER 는 merging 해줄 필요가 없으므로 order 최대값 - 1 까지 증가하며 합칠 수 있는 buddy page frame 이 있는지 확인한다. 
+  * __find_buddy_pfn 함수를 통해 반환할 pfn 에 대한 buddy page frame 을 구해와 그에 해당하는 **struct page** 를 설정한다. 
+  * zone 내에 hole 이 있을 경우, buddy page frmae 이 그 hole 에 해당한다면 merging 해줄 수 없으므로 더이상 merging 검사하지 않는다. 
+  * **page_is_buddy** 함수를 통해 buddy page 가 할당해제 요청온 page 와 같은 order 크기의 free page 이며, PG_buddy 가 설정되어 buddy allocator 의 free page 가 맞는지 확인한다. buddy page 가 아니거나 같은 order 가 아니면 더이상 merging 검사하지 않는다.
+  * **page_is_guard** 함수를 통해 buddy page 가 guard page 일 경우, guard page bit 를 clear 해주고 guard page 가 아니라 그냥 free buddy page 일 경우, buddy 의 free list 에서 삭제하고, 해당 free list 의 counter 감소 해주며, buddy page 가 이제 page 와 합쳐질 것이므로 order 정보 및 PG_buddy 를 clear 해준다. 
+* 또한 상위 order 에 대해 검사 가능한 경우, 한번더 검사를 수행하여 또 merging 이 가능하면 buddy 의 cold page 로 추가해 주어 list 의 끝에 추가해 주고, 불가능하다면 hot page 로 buddy list 에 추가해 준다. 
+```c
+// page_pfn 에 대한 order 단위 buddy page frame 을 구하는 함수. 
+// XOR 연산을 활용하여 buddy 구함
+//  - 나머지 bit 그대로 두고 order 크기의 bit 가 설정되어 있다면 
+//    꺼주고 설정되어 있지 않다면 켜줌으로써 buddy 를 구함 
+//    e.g. 
+//         order 1 0000 0001 에 대해 on/off 
+//         pfn 0  ... 0000 0000 -> buddy_pfn 1  ... 0000 0001
+//         pfn 1  ... 0000 0001 -> buddy_pfn 0  ... 0000 0000
+//  
+//         order 3 0000 1000 에 대해 on/off
+//         pfn 16 ... 0001 0000 -> buddy_pfn 24 ... 0001 1000
+//         pfn 24 ... 0001 1000 -> buddy_pfn 16 ... 0001 0000
+//      
+static inline unsigned long
+__find_buddy_pfn(unsigned long page_pfn, unsigned int order)
+{   
+    return page_pfn ^ (1 << order);
+    // order 위치의 bit 를 set/unset 하여 buddy pfn 구함
+}           
+```
+**__find_buddy_pfn** 함수에서는 order 에 맞는 bit 를 set/unset 해줌으로써 page 에 대한 buddy 를 찾을 수 있다. 
+
+## 3.5.7 Allocation of Discontiguous Pages in the Kernel
 ## 3.5.8 Kernel Mappings
