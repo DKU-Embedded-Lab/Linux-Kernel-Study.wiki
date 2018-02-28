@@ -2195,7 +2195,7 @@ inline void post_alloc_hook(struct page *page, unsigned int order,
 * **arch_alloc_pages** 함수를 통해 architecture 별 page 할당 관련 mechanism 을 수행한다. (v4.11 에서는 s390 만 수행)
 * **kernel_map_pages** 는 ... pass..
 * **kernel_poison_pages** 함수를 통해 CONFIG_PAGE_POISONING 설정 시, buddy 로 부터 받은 page 에 대해 poisoning 검사를 수행하여 해당 page 가 그전에 free 될때, write 된 poison pattern 을 기반으로 bit error / memory corruption 을 검사한다. 
-* **kasan_alloc_pages** 함수는 ... pass.. 
+* **kasan_alloc_pages** 함수는 kernel address space 의 kasan address space 의 shadow memory 내에 현재 할당하려는 page 영역에 기록된 KASAN_FREE_PAGE 를 새로운 page 할당이 될 것으므로 0 으로 초기화 해주는 역할을 수행한다. 
 * **set_page_owner** 함수를 통해 CONFIG_PAGE_OWNER 가 설정되어 있을 시, **struct page** 에 해당하는 아래와 같은 추가 정보를 가질
  **struct page_owner** 를 **struct pglist_data** 로부터 찾아 **struct page_owner** 가 들어있는 위치에서 offset 만큼 이동하여 **struct page_ext** 를 찾고, 할당될 때의 gfp flag 정보, order 정보 등의 debugging 정보를 설정한다. 
 ```c
@@ -2299,10 +2299,11 @@ static __always_inline void set_compound_head(struct page *page, struct page *he
 }   
 ```
 **set_compound_order** 함수와 **set_compound_head** 함수를 통해 compound page 의 tail page 임을 나타내는 방법인 order 정보를 기록하고 head page 의 주소설정 및 0-bit 를 설정하여 초기화 한다. 
-
 ```c
 __alloc_pages_slowpath 작성 필요
 ```
+
+
 ## 3.5.6 Freeing Pages
 per-CPU Cache 또는 buddy allocator 로부터 받은 page 를 다시 per-CPU cache, buddy allocator 에게 반환하는 과정은 __free_pages 를 통해 수행된다. 
 ```c
@@ -2400,9 +2401,6 @@ out:
 * per-CPU cache 인 **struct per_cpu_pages** 를 가져와 hot page 일 경우, list 의 앞에 추가해 주고, cold 일 경우 끝에 추가해 주고 counter 를 증가시킨다. 
 * 추가한 결과 per-CPU cache 가 가진 page 의 수가 limit 값인 high 보다 높아진다면 **free_pages_bulk** 함수를 통해 batch 만큼의 page 를 buddy allocator 에게 돌려준다. 
 ```c
-free_pcp_prepare
-```
- */
 // per-CPU cache 인 pcp 에서 count 만큼의 page 를 migratetype 별로 
 // RR 방식으로 buddy 에게 돌려줌
 static void free_pcppages_bulk(struct zone *zone, int count,
